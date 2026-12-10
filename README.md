@@ -1,6 +1,6 @@
 # llama-cuda80: llama.cpp on NVIDIA Fermi GPUs with CUDA 8.0
 
-This patch series builds the llama.cpp CUDA backend for NVIDIA GPUs with compute capability 2.x. It targets Fermi cards: sm_21 is built and tested; sm_20 builds with `CMAKE_CUDA_ARCHITECTURES=20` but is untested. It carries the shared old-GPU patches from llama-cuda102 plus eleven Fermi patches (0010-0020).
+This patch series builds the llama.cpp CUDA backend for NVIDIA GPUs with compute capability 2.x. It targets Fermi cards: sm_21 is built and tested; sm_20 builds with `CMAKE_CUDA_ARCHITECTURES=20` but is untested. It carries the shared old-GPU patches from llama-cuda102 plus thirteen Fermi patches (0010-0022).
 
 ## Tested hardware
 
@@ -31,7 +31,7 @@ The CUDA 8.0 installer is about 1.5 GB. It verifies NVIDIA's published MD5 and t
 
 CUDA 8.0's fatbinary accepts an older option format than clang 22 emits. `make-toolkit.sh` creates an overlay with a wrapper that translates those arguments. It also gives the overlay its own copies of CUDA 8.0's device-functions headers that omit two conflicting unsigned-short half helpers; the CUDA 8.0 installation itself is not modified.
 
-`build.sh` applies the 20 patches to llama.cpp v1.0.0 and builds sm_21 by default. Set `CMAKE_CUDA_ARCHITECTURES=20` to build sm_20. The binaries are in `work/llama.cpp/build/bin`.
+`build.sh` applies the 22 patches to llama.cpp v1.0.0 and builds sm_21 by default. Set `CMAKE_CUDA_ARCHITECTURES=20` to build sm_20. The binaries are in `work/llama.cpp/build/bin`.
 
 ## Test
 
@@ -49,13 +49,13 @@ On the GeForce GTX 550 Ti (llama-bench, `-fa 0`):
 
 | Model | Token generation (tg64) |
 |---|---|
-| LFM2.5-350M Q4_K_M | 62.1 tokens/s |
-| Qwen3-0.6B Q4_K_M | 33.1 tokens/s |
+| LFM2.5-350M Q4_K_M | 69.2 tokens/s |
+| Qwen3-0.6B Q4_K_M | 36.0 tokens/s |
 | Qwen3-0.6B Q8_0 | 22.8 tokens/s |
 
-Qwen3-0.6B Q4_K_M processes a 256-token prompt at 249.0 tokens/s (llama-bench pp256, default batch sizes). Its perplexity is 17.2658 over 16 chunks of GPL-3 text at context 256, and decode perplexity (one token at a time) matches batched within 0.02%. `test-backend-ops` runs all 128 operations; the only failing cases are the 14 f16 rope precision cases described under Limits, and 4 cases need more than 1 GB. These are single recorded results, not speed guarantees for other Fermi cards.
+Qwen3-0.6B Q4_K_M processes a 256-token prompt at 248.9 tokens/s (llama-bench pp256, default batch sizes). Its perplexity is 17.2658 over 16 chunks of GPL-3 text at context 256, and decode perplexity (one token at a time) matches batched within 0.02%. `test-backend-ops` runs all 128 operations; the only failing cases are the 14 f16 rope precision cases described under Limits, and 4 cases need more than 1 GB. These are single recorded results, not speed guarantees for other Fermi cards.
 
-Patch 0012 runs the Kepler matrix-vector kernels on Fermi; without it (`GGML_CUDA_KEPLER_MMV=0`) token generation is about half as fast. Patch 0015 caps the Q8_0 matrix-vector kernel at 42 registers on Fermi, which makes Q8_0 models generate 18-22% faster (`GGML_FERMI_Q8_MINB=1` restores the previous kernel). Patch 0017 adds a Q6_K matrix-vector kernel without warp shuffles, which makes Q4_K_M models (their output and some feed-forward tensors are Q6_K) generate 6-10% faster (`GGML_CUDA_KEPLER_MMV_Q6K=d32` restores the previous kernel). Patch 0020 adds an opt-in Q4_K matrix-vector kernel for Fermi that quantizes activations to int8 and multiplies with `vmad` (`GGML_CUDA_KEPLER_MMV_Q4K=vm`): token generation is 12-16% faster on Qwen3-0.6B and Llama-3.2-1B Q4_K_M, but int8 activations change the results (decode perplexity no longer matches batched within 0.1%, and some models lose more than others), so it is not the default.
+Patch 0012 runs the Kepler matrix-vector kernels on Fermi; without it (`GGML_CUDA_KEPLER_MMV=0`) token generation is about half as fast. Patch 0015 caps the Q8_0 matrix-vector kernel at 42 registers on Fermi, which makes Q8_0 models generate 18-22% faster (`GGML_FERMI_Q8_MINB=1` restores the previous kernel). Patch 0017 adds a Q6_K matrix-vector kernel without warp shuffles, which makes Q4_K_M models (their output and some feed-forward tensors are Q6_K) generate 6-10% faster (`GGML_CUDA_KEPLER_MMV_Q6K=d32` restores the previous kernel). Patches 0021-0022 add a Q4_K matrix-vector kernel for Fermi that quantizes activations to int16 and multiplies with `vmad` (byte by half-word), and make it the default for single-vector Q4_K products with an even block count and a row count that is a multiple of 4: Q4_K_M models generate 7-11% faster, and the results stay within 1e-6 KL divergence of the float path (other shapes keep the previous choice between the `vk2` and `sy` kernels; `GGML_CUDA_KEPLER_MMV_Q4K=vk2` or `=sy` selects one of those for all shapes). Patch 0020 adds an opt-in int8 version (`GGML_CUDA_KEPLER_MMV_Q4K=vm`) that is 3-5% faster still, but int8 activations change the results (decode perplexity no longer matches batched within 0.1%, and some models lose more than others), so it is not the default.
 
 ## Limits
 

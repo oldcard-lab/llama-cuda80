@@ -1,0 +1,38 @@
+From 296de46c52b88a643a268ea72cbecb2d8d9df4cf Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Thu, 10 Dec 2026 21:34:42 +0000
+Subject: [PATCH] cuda: Fermi auto runs the vm16 Q4_K kernel for single vectors
+
+With GGML_CUDA_KEPLER_MMV_Q4K unset or auto, Fermi builds use vm16 for
+single-vector Q4_K products with even shapes. vk2 stays available with
+GGML_CUDA_KEPLER_MMV_Q4K=vk2, and vm (int8 activations) stays opt-in.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 6ba6ab7..85edf3e 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -79,7 +79,7 @@ enum mmvk_q4_k_variant {
+     MMVK_Q4_K_VK2,
+     MMVK_Q4_K_SY,
+     MMVK_Q4_K_VM, // Fermi only: int8 y + VMAD (GGML_CUDA_FERMI builds; elsewhere falls back to vk2)
+-    MMVK_Q4_K_VM16, // Fermi only: int16 y + VMAD byte x halfword (as VM)
++    MMVK_Q4_K_VM16, // Fermi only: int16 y + VMAD byte x halfword (as VM); what AUTO runs on Fermi for even shapes
+ };
+ 
+ enum mmvk_q6_k_variant {
+@@ -4319,7 +4319,8 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                                 stride_row_x, stream);
+             return true;
+         }
+-        if (ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_VM16 && (nb & 1) == 0 && (nrows & 3) == 0 &&
++        if ((ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_VM16 || ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_AUTO) &&
++                (nb & 1) == 0 && (nrows & 3) == 0 &&
+                 src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
+             // One contiguous vector with even shapes only (as VM; odd shapes stay on vk2): the int16 copy has its own layout.
+             const int64_t ne10        = src1->ne[0];
+-- 
+2.53.0
+

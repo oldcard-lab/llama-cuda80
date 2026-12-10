@@ -1,0 +1,250 @@
+From fc4a1b0637e16461f33957f10e9794f186258bdc Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Thu, 10 Dec 2026 21:34:42 +0000
+Subject: [PATCH] cuda: opt-in Q4_K matrix-vector kernel with int16 activations
+ for Fermi (vm16)
+
+GGML_CUDA_KEPLER_MMV_Q4K=vm16 quantizes the vector to int16 in blocks of 32
+(float scale, exact float sum for the min term) and multiplies with VMAD
+byte x halfword (u8 x s16, exact on sm_21). Layout and the shared scale table
+are those of vm. Even shapes only (nb even, rows multiple of 4); others stay
+on vk2.
+
+GTX 550 Ti, decode perplexity (-ub 1) vs batched, 2 chunks: Qwen3-0.6B
+-0.025%, LFM2.5-350M -0.052%, gemma-3-270m -0.008%, Llama-3.2-1B -0.029%.
+KLD vs the float decode path about 1e-6, same top token 100%.
+tg128 vs auto: Qwen3-0.6B 33.07 -> 35.97, LFM2.5-350M 62.22 -> 69.19,
+Llama-3.2-1B 19.44 -> 21.53. test-backend-ops MUL_MAT 2349/2349.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 193 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 192 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 5a0d27f..6ba6ab7 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -79,6 +79,7 @@ enum mmvk_q4_k_variant {
+     MMVK_Q4_K_VK2,
+     MMVK_Q4_K_SY,
+     MMVK_Q4_K_VM, // Fermi only: int8 y + VMAD (GGML_CUDA_FERMI builds; elsewhere falls back to vk2)
++    MMVK_Q4_K_VM16, // Fermi only: int16 y + VMAD byte x halfword (as VM)
+ };
+ 
+ enum mmvk_q6_k_variant {
+@@ -172,8 +173,11 @@ static mmvk_q4_k_variant ggml_cuda_kepler_mmv_q4k_variant() {
+         if (std::strcmp(env, "vm") == 0) {
+             return MMVK_Q4_K_VM;
+         }
++        if (std::strcmp(env, "vm16") == 0) {
++            return MMVK_Q4_K_VM16;
++        }
+         GGML_LOG_WARN("%s: unknown GGML_CUDA_KEPLER_MMV_Q4K=\"%s\", using auto "
+-                      "(valid: auto vk2 sy vm)\n", __func__, env);
++                      "(valid: auto vk2 sy vm vm16)\n", __func__, env);
+         return MMVK_Q4_K_AUTO;
+     }();
+     return variant;
+@@ -2691,6 +2695,177 @@ static void launch_mmvk_q4_k_vm(
+     }
+ }
+ 
++// Q4_K x int16 y matrix-vector kernel for Fermi, "vm16" (2026-12-10). Opt-in: GGML_CUDA_KEPLER_MMV_Q4K=vm16.
++// vm's layout and shared scale table, but y is quantized to int16 per 32 values (float scale, exact float sum)
++// and multiplied with VMAD byte x halfword (u8 x s16, exact on sm_21: vm16/vmad16sem.cu). int8 y cost vm 0.4-0.9%
++// decode perplexity (LFM2.5-350M 26%), which breaks the gate's 0.1% decode-vs-batched rule; int16 y cuts the
++// quantization error 256x. Each lane loads twice the y bytes of vm (two words per 4 weights). Per accumulator
++// |sum| <= 4 * 15 * 32768 < 2^21, inside the float-magic window of +-2^22.
++
++struct block_q16_fermi_vm {
++    float   d;      // amax / 32767
++    float   s;      // exact float sum of the 32 inputs (for the min term)
++    int16_t qs[32];
++};
++static_assert(sizeof(block_q16_fermi_vm) == 72, "block_q16_fermi_vm size");
++
++static __device__ __forceinline__ void q4_k_vm16_dot(const uint32_t qs, const int2 y_lo, const int2 y_hi, int & a_lo, int & a_hi) {
++    const uint32_t lo = qs & 0x0F0F0F0Fu;
++    const uint32_t hi = (qs >> 4) & 0x0F0F0F0Fu;
++    asm("vmad.s32.u32.s32 %0, %1.b0, %2.h0, %0;" : "+r"(a_lo) : "r"(lo), "r"(y_lo.x));
++    asm("vmad.s32.u32.s32 %0, %1.b0, %2.h0, %0;" : "+r"(a_hi) : "r"(hi), "r"(y_hi.x));
++    asm("vmad.s32.u32.s32 %0, %1.b1, %2.h1, %0;" : "+r"(a_lo) : "r"(lo), "r"(y_lo.x));
++    asm("vmad.s32.u32.s32 %0, %1.b1, %2.h1, %0;" : "+r"(a_hi) : "r"(hi), "r"(y_hi.x));
++    asm("vmad.s32.u32.s32 %0, %1.b2, %2.h0, %0;" : "+r"(a_lo) : "r"(lo), "r"(y_lo.y));
++    asm("vmad.s32.u32.s32 %0, %1.b2, %2.h0, %0;" : "+r"(a_hi) : "r"(hi), "r"(y_hi.y));
++    asm("vmad.s32.u32.s32 %0, %1.b3, %2.h1, %0;" : "+r"(a_lo) : "r"(lo), "r"(y_lo.y));
++    asm("vmad.s32.u32.s32 %0, %1.b3, %2.h1, %0;" : "+r"(a_hi) : "r"(hi), "r"(y_hi.y));
++}
++
++// y -> int16 blocks of 32. One thread per value; ne0 is a multiple of 256 (padded).
++static __global__ void quantize_q16_fermi_vm(const float * __restrict__ x, block_q16_fermi_vm * __restrict__ y,
++        const int64_t ne00, const int64_t ne0) {
++    const int64_t i0 = static_cast<int64_t>(blockDim.x) * blockIdx.x + threadIdx.x;
++    if (i0 >= ne0) {
++        return;
++    }
++    const float xi   = i0 < ne00 ? x[i0] : 0.0f;
++    const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
++    const float sum  = warp_reduce_sum<QK8_1>(xi);
++    const float d    = amax / 32767.0f;
++    const int   q    = amax == 0.0f ? 0 : static_cast<int>(roundf(xi / d));
++    const int64_t ib = i0 / QK8_1;
++    y[ib].qs[i0 % QK8_1] = static_cast<int16_t>(q);
++    if (i0 % QK8_1 == 0) {
++        y[ib].d = d;
++        y[ib].s = sum;
++    }
++}
++
++template <bool EVEN_NB, bool FULL4>
++__launch_bounds__(128)
++static __global__ void mul_mat_vec_q4_K_fermi_vm16(
++        const block_q4_K * __restrict__ vx,
++        const block_q16_fermi_vm * __restrict__ vy,
++        float * __restrict__ dst,
++        const int nb,
++        const int nrows,
++        const int64_t stride_row_x) {
++    constexpr int ROWS_PER_WARP   = 4;
++    constexpr int WARPS           = 4;
++    constexpr int BLOCKS_PER_ITER = 2;
++    constexpr int YW              = sizeof(block_q16_fermi_vm) / sizeof(int); // 18 words per y block
++    __shared__ float sc_tab[WARPS][2][32];
++
++    const int first_row_in = blockIdx.x * (WARPS * ROWS_PER_WARP) + threadIdx.y * ROWS_PER_WARP;
++    if (first_row_in >= nrows) {
++        return; // warp-uniform
++    }
++
++    const int lane  = threadIdx.x;
++    const int ix    = lane >> 4;
++    const int itid  = lane & 15;
++    const int j     = itid & 7;
++    const int c0    = itid >> 3;
++    const int r_hdr = itid >> 2;
++    const int c_hdr = itid & 3;
++
++    const uint8_t * x_ptr   = reinterpret_cast<const uint8_t *>(vx + static_cast<int64_t>(first_row_in) * stride_row_x + ix);
++    const int64_t row_bytes = stride_row_x * static_cast<int64_t>(sizeof(block_q4_K));
++    const int row_lim       = FULL4 ? 3 : ((nrows - 1 - first_row_in < 3) ? (nrows - 1 - first_row_in) : 3);
++    const block_q16_fermi_vm * y_ptr = vy + 8 * ix;
++
++    volatile float * tab = sc_tab[threadIdx.y][ix];
++
++    float acc[ROWS_PER_WARP] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    float mt_acc = 0.0f;
++
++#pragma unroll 1
++    for (int rem = nb; ; ) {
++        const bool valid = EVEN_NB ? true : (ix < rem);
++
++        const uint8_t * p_hdr = FULL4 ? (x_ptr + r_hdr * row_bytes) : (x_ptr + ((r_hdr <= row_lim) ? r_hdr * row_bytes : 0));
++        const uint4 hdr = valid ? *reinterpret_cast<const uint4 *>(p_hdr) : make_uint4(0u, 0u, 0u, 0u);
++        const float2 yds0 = valid ? *reinterpret_cast<const float2 *>(y_ptr + 2 * c_hdr)     : make_float2(0.0f, 0.0f);
++        const float2 yds1 = valid ? *reinterpret_cast<const float2 *>(y_ptr + 2 * c_hdr + 1) : make_float2(0.0f, 0.0f);
++
++        // This lane's y: sub-blocks 2c0, 2c0 + 1, 4 + 2c0, 5 + 2c0, values 4j..4j+3 (two int16 pairs each).
++        const int2 * yq = reinterpret_cast<const int2 *>(reinterpret_cast<const int *>(y_ptr + 2 * c0) + 2 + 2 * j);
++        const int2 z = make_int2(0, 0);
++        const int2 y0 = valid ? yq[0]          : z;
++        const int2 y1 = valid ? yq[YW / 2]     : z;
++        const int2 y2 = valid ? yq[4 * YW / 2] : z;
++        const int2 y3 = valid ? yq[5 * YW / 2] : z;
++
++        const uint8_t * x_qs = x_ptr + offsetof(block_q4_K, qs) + 4 * itid;
++        uint32_t w0[ROWS_PER_WARP], w1[ROWS_PER_WARP];
++#pragma unroll
++        for (int r = 0; r < ROWS_PER_WARP; ++r) {
++            const uint8_t * q = FULL4 ? (x_qs + r * row_bytes) : (x_qs + ((r <= row_lim) ? r * row_bytes : 0));
++            w0[r] = valid ? *reinterpret_cast<const uint32_t *>(q)      : 0u;
++            w1[r] = valid ? *reinterpret_cast<const uint32_t *>(q + 64) : 0u;
++        }
++
++        float d_sc0, d_sc1, d_m0, d_m1;
++        q4_k_decode_chunk_hdr(hdr, c_hdr, d_sc0, d_sc1, d_m0, d_m1);
++        mt_acc = fmaf(d_m0, yds0.y, fmaf(d_m1, yds1.y, mt_acc));
++
++        tab[r_hdr * 8 + 2 * c_hdr]     = d_sc0 * yds0.x;
++        tab[r_hdr * 8 + 2 * c_hdr + 1] = d_sc1 * yds1.x;
++        asm volatile("" ::: "memory"); // warp lockstep on sm_2x: the stores above are visible to the loads below
++
++#pragma unroll
++        for (int r = 0; r < ROWS_PER_WARP; ++r) {
++            int a0 = static_cast<int>(Q4K_VM_MAGIC), a1 = a0, a2 = a0, a3 = a0;
++            q4_k_vm16_dot(w0[r], y0, y1, a0, a1);
++            q4_k_vm16_dot(w1[r], y2, y3, a2, a3);
++            const float f0 = tab[r * 8 + 2 * c0];
++            const float f1 = tab[r * 8 + 2 * c0 + 1];
++            const float f2 = tab[r * 8 + 4 + 2 * c0];
++            const float f3 = tab[r * 8 + 5 + 2 * c0];
++            acc[r] = fmaf(f0, q4_k_vm_tofloat(a0), acc[r]);
++            acc[r] = fmaf(f1, q4_k_vm_tofloat(a1), acc[r]);
++            acc[r] = fmaf(f2, q4_k_vm_tofloat(a2), acc[r]);
++            acc[r] = fmaf(f3, q4_k_vm_tofloat(a3), acc[r]);
++        }
++        asm volatile("" ::: "memory"); // keep next iteration's table stores after these loads
++
++        rem -= BLOCKS_PER_ITER;
++        if (rem <= 0) {
++            break;
++        }
++        x_ptr += BLOCKS_PER_ITER * sizeof(block_q4_K);
++        y_ptr += BLOCKS_PER_ITER * (QK_K / QK8_1);
++    }
++
++    // Branch-free min-term add, as in vm (divergence before the emulated-shuffle reduction gives stale values).
++    const int r_hdr_out = (lane >> 2) & 3;
++    acc[0] += q4_k_vm_sel(r_hdr_out, 0, mt_acc);
++    acc[1] += q4_k_vm_sel(r_hdr_out, 1, mt_acc);
++    acc[2] += q4_k_vm_sel(r_hdr_out, 2, mt_acc);
++    acc[3] += q4_k_vm_sel(r_hdr_out, 3, mt_acc);
++
++    const float sum = warp_reduce_sum_4rows_packed(acc[0], acc[1], acc[2], acc[3], lane);
++    if (lane < ROWS_PER_WARP && first_row_in + lane < nrows) {
++        dst[first_row_in + lane] = sum;
++    }
++}
++
++static void launch_mmvk_q4_k_vm16(
++        const block_q4_K * src0_d, const block_q16_fermi_vm * src1_q, float * dst_d,
++        const int nb, const int nrows, const int64_t stride_row_x, cudaStream_t stream) {
++    mmvk_trace(GGML_TYPE_Q4_K, "vm16", nrows, static_cast<int64_t>(nb) * QK_K);
++    constexpr int rows_per_block = 16;
++    const unsigned int nblocks_x = static_cast<unsigned int>((static_cast<int64_t>(nrows) + rows_per_block - 1) / rows_per_block);
++    const dim3 block_nums(nblocks_x, 1, 1);
++    const dim3 block_dims(WARP_SIZE, 4, 1);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++    // Even shapes only (the caller checks): the partial template <false, false> spills (REG 63, STACK 8) and was
++    // never measured, so odd shapes stay on vk2.
++    ggml_cuda_kernel_launch(mul_mat_vec_q4_K_fermi_vm16<true, true>, launch_params,
++        src0_d, src1_q, dst_d, nb, nrows, stride_row_x);
++}
++
+ #endif // defined(GGML_CUDA_FERMI)
+ 
+ static __device__ __forceinline__ float q8_0_dot4_bias(const uint32_t q, const float4 y) {
+@@ -4144,6 +4319,22 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                                 stride_row_x, stream);
+             return true;
+         }
++        if (ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_VM16 && (nb & 1) == 0 && (nrows & 3) == 0 &&
++                src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
++            // One contiguous vector with even shapes only (as VM; odd shapes stay on vk2): the int16 copy has its own layout.
++            const int64_t ne10        = src1->ne[0];
++            const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++            ggml_cuda_pool_alloc<char> src1_q16(ctx.pool(), ne10_padded * sizeof(block_q16_fermi_vm) / QK8_1);
++            {
++                const int64_t qblocks = ne10_padded / 256;
++                const ggml_cuda_kernel_launch_params qparams(dim3(static_cast<unsigned int>(qblocks)), dim3(256), 0, stream);
++                ggml_cuda_kernel_launch(quantize_q16_fermi_vm, qparams, src1_d,
++                    reinterpret_cast<block_q16_fermi_vm *>(src1_q16.get()), ne10, ne10_padded);
++            }
++            launch_mmvk_q4_k_vm16(src0_d, reinterpret_cast<const block_q16_fermi_vm *>(src1_q16.get()), dst_d, nb, nrows,
++                                  stride_row_x, stream);
++            return true;
++        }
+ #endif // defined(GGML_CUDA_FERMI)
+         switch (ggml_cuda_kepler_mmv_q4k_variant()) {
+             case MMVK_Q4_K_SY:
+-- 
+2.53.0
+

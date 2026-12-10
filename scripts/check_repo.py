@@ -125,7 +125,7 @@ def check_published_results():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     required = (
         r"All 128 backend operations ran; every case passed except 14 known f16 rope precision cases",
-        r"\| Qwen3-0\.6B Q4_K_M \| 33\.1 tokens/s \|",
+        r"\| Qwen3-0\.6B Q4_K_M \| 36\.0 tokens/s \|",
         r"perplexity is 17\.2658 over 16 chunks of GPL-3 text at context 256",
     )
     for pattern in required:

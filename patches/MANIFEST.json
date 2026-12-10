@@ -82,7 +82,15 @@
     {
       "file": "0020-cuda-opt-in-Q4_K-matrix-vector-kernel-with-int8-acti.patch",
       "sha256": "bb2741a62f4723596d1277062c3b4d37453c80f3b0e616ab4eba08850fb1487c"
+    },
+    {
+      "file": "0021-cuda-opt-in-Q4_K-matrix-vector-kernel-with-int16-act.patch",
+      "sha256": "3e766403a1fa3274c3967f370a619345715050c5ff44af53319a252fad1403ab"
+    },
+    {
+      "file": "0022-cuda-Fermi-auto-runs-the-vm16-Q4_K-kernel-for-single.patch",
+      "sha256": "2ba517cbfd882278ff51848034d83e9523ebeb9baea9871bf4399c599e8ab93d"
     }
   ],
-  "tree": "5e8ffaf5368d8b2aefa9f04024b8a1ae5845a125"
+  "tree": "9efb8b874d5503d5c2d5127b134c57e11862b4ae"
 }
