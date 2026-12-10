@@ -1,0 +1,129 @@
+From daa7c9ec304037b8a77ef0b954565118a990fcbb Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 19:27:23 +0000
+Subject: [PATCH] cuda: Fermi fixes from a review of the series
+
+- Q6_K f21 kernel: choose 32-bit or 16-bit weight loads from the block address,
+  not from its offset. A view or a channel/sample stride with an odd number of
+  210-byte blocks leaves the matrix base only 2-byte aligned, and the offset
+  test then issued misaligned 32-bit loads. f21 also keeps row offsets in 32
+  bits, so matrices whose byte span does not fit now take the previous kernels.
+- mmvk on Fermi: the launchers do not stride over blocks, and Fermi grids stop
+  at 65535 blocks in x. Matrices with more rows than that allows (262140 for the
+  4-rows-per-block kernels, 524280 otherwise) take the stock kernels, which
+  split their launches on Fermi.
+- unary.cu: three kernels (swiglu clamp, silu back, leaky relu) took their
+  CUDA 8.0 branch in Fermi builds and passed f32 inputs through __half2float,
+  which rounded them to f16 precision. They now use the same guard as
+  cpy-utils.cuh, which includes the CUDA 10.2 fp16 header.
+- The Q8_0 42-register variant is selected only on cc < 3.0.
+- top-k: assert instead of looping forever when one row needs more blocks than
+  a grid launch allows.
+
+Kepler and newer builds are unchanged, except that the unary and top-k
+changes are guards that are already true or unreachable there.
+---
+ ggml/src/ggml-cuda/mmvk.cu  | 21 ++++++++++++++++++---
+ ggml/src/ggml-cuda/top-k.cu |  1 +
+ ggml/src/ggml-cuda/unary.cu |  6 +++---
+ 3 files changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 3e68143..0ce8803 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -2391,7 +2391,9 @@ static __global__ void mul_mat_vec_q6_K_fermi_f21(
+                 for (int r = 0; r < RP; ++r) {
+                     const uint32_t boff = roff[r] + static_cast<uint32_t>(tb + b) * 210u;
+                     const uint8_t * blk = W + boff;
+-                    if ((boff & 2u) == 0) {
++                    // the address, not the offset: W itself is only 2-byte aligned for a view or channel/sample
++                    // stride with an odd number of 210-byte blocks
++                    if ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(blk)) & 2u) == 0) {
+                         const uint32_t * b32 = reinterpret_cast<const uint32_t *>(blk);
+                         L0[r] = b32[16 * ip + g];
+                         L1[r] = b32[16 * ip + 8 + g];
+@@ -3657,6 +3659,16 @@ bool ggml_cuda_should_use_mmvk(const ggml_tensor * src0, const ggml_tensor * src
+     if (!mmvk_cc_supported(cc)) {
+         return false;
+     }
++    // Fermi grids are limited to 65535 blocks in x, and the mmvk launchers do not stride over blocks: kernels with
++    // 4 rows per block (Q5_K vk2, Q3_K pl, IQ3_XXS with one row per warp) stop at 262140 rows, the others at 524280.
++    // Larger matrices take the stock kernels, which split their launches on Fermi.
++    if (cc < GGML_CUDA_CC_KEPLER && src0 != nullptr) {
++        const bool rpb4 = src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_IQ3_XXS;
++        if (src0->ne[1] > (rpb4 ? 65535LL * 4 : 65535LL * 8)) {
++            mmvk_trace_stock(src0->type, "fermi-grid", src0->ne[1], src0->ne[0]);
++            return false;
++        }
++    }
+     if (src0 != nullptr && src0->type == GGML_TYPE_IQ3_XXS && !ggml_cuda_kepler_mmv_iq3_enabled()) {
+         mmvk_trace_stock(src0->type, "off", src0->ne[1], src0->ne[0]);
+         return false;
+@@ -4013,7 +4025,10 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                 && (reinterpret_cast<uintptr_t>(src1_d) & 15u) == 0u
+                 && (reinterpret_cast<uintptr_t>(src0_d) & 1u) == 0u
+                 && (dst->ne[2] == 1 || (stride_channel_y & 3) == 0)
+-                && (dst->ne[3] == 1 || (stride_sample_y & 3) == 0);
++                && (dst->ne[3] == 1 || (stride_sample_y & 3) == 0)
++                // f21 keeps row byte offsets in 32 bits (registers); larger matrices take d32/vk
++                && static_cast<uint64_t>(nrows) * static_cast<uint64_t>(stride_row_x) * sizeof(block_q6_K) < 0xFFFF0000ull
++                && nrows <= INT32_MAX - 64;
+             // Default on Fermi; GGML_CUDA_KEPLER_MMV_Q6K=d32 selects the previous kernels.
+             if (ggml_cuda_kepler_mmv_q6k_variant() != MMVK_Q6_K_D32 && f21_ok) {
+                 launch_mmvk_q6_k_f21(
+@@ -4093,7 +4108,7 @@ bool ggml_cuda_mul_mat_vec_kepler(
+ #define Q8WS2(MINB_, SH_) launch_mmvk_q8_0_ws2<MINB_, SH_>(src0_d, src1_d, dst_d, nb, nrows, stride_row_x, \
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream)
+-            if (ggml_cuda_fermi_q8_minb() == 6) {
++            if (cc < GGML_CUDA_CC_KEPLER && ggml_cuda_fermi_q8_minb() == 6) {
+                 if (q8_even_pairs_ok) {
+                     Q8WS2(6, true);
+                 } else {
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 093fc41..8d40b3b 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -282,6 +282,7 @@ static void top_k_radix_cuda(
+         // Keep the flattened row/block grid within the architecture limit. On
+         // Kepler and newer this leaves the original launch and row grouping intact.
+         const int64_t launch_nrows_max = ggml_cuda_max_grid_x() / blocks_per_row;
++        GGML_ASSERT(launch_nrows_max > 0 && "a row needs more blocks than one grid launch allows");
+         for (int64_t row_offset = 0; row_offset < iter_nrows; row_offset += launch_nrows_max) {
+             const int launch_nrows = std::min<int64_t>(launch_nrows_max, iter_nrows - row_offset);
+             top_k_radix_state * launch_states = states + row_offset;
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index de6e3f3..e2c7358 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -495,7 +495,7 @@ static __global__ void swiglu_clamp_kernel(const T * gate, const T * up, T * dst
+         const int64_t j0 = (i / n) * o0 + (i % n);
+         const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+ 
+-        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+         dst[i] = (T) ggml_cuda_op_swiglu_clamp_single((float) gate[j0], (float) up[j1], limit);
+         #else
+         dst[i] = ggml_cuda_cast<T>(ggml_cuda_op_swiglu_clamp_single(__half2float(gate[j0]), __half2float(up[j1]), limit));
+@@ -623,7 +623,7 @@ static __device__ __forceinline__ float op_silu_back(float grad, float x) {
+ template <class T>
+ static __global__ void silu_back_kernel(const T * grad, const T * xf, T * dst, const int64_t k) {
+     for (int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x; i < k; i += int64_t(gridDim.x)*blockDim.x) {
+-        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+         dst[i] = (T)op_silu_back((float)grad[i], (float)xf[i]);
+         #else
+         dst[i] = ggml_cuda_cast<T>(op_silu_back(__half2float(grad[i]), __half2float(xf[i])));
+@@ -669,7 +669,7 @@ static __device__ __forceinline__ float op_leaky_relu(float x, const float negat
+ template <class T>
+ static __global__ void leaky_relu_kernel(const T * x, T * dst, const int64_t k, const float negative_slope) {
+     for (int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x; i < k; i += int64_t(gridDim.x)*blockDim.x) {
+-        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++        #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+         dst[i] = (T)op_leaky_relu((float)x[i], negative_slope);
+         #else
+         dst[i] = ggml_cuda_cast<T>(op_leaky_relu(__half2float(x[i]), negative_slope));
+-- 
+2.53.0
+

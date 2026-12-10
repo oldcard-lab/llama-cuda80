@@ -1,0 +1,36 @@
+From aef08e25803bc7c27dbabb4f91090461fcafb9e6 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 02:11:33 +0000
+Subject: [PATCH] cuda: decline the expert-group top-k MoE fusion on Fermi
+
+The fused expert-group mask (n_expert_groups > 1, DeepSeek-style routing)
+faults with an illegal address on sm_2x; the unfused graph passes all
+TOPK_MOE cases. The fault is present without this series' Fermi launch
+changes as well. Expert-group MoE models do not fit Fermi-era cards, so
+GGML_CUDA_FERMI builds decline that one fusion on compute capability 2.x and
+run the unfused ops. Kepler and newer are unchanged.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index dfcd916..ef53a4c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4161,6 +4161,13 @@ static bool ggml_cuda_topk_moe_group_fusion(const struct ggml_cgraph * cgraph, i
+     GGML_UNUSED_VARS(cgraph, node_idx, selection, args);
+     return false;
+ #else
++#if defined(GGML_CUDA_FERMI)
++    // The fused expert-group mask faults with an illegal address on sm_2x (GTX 550 Ti, test-backend-ops TOPK_MOE with
++    // n_expert_groups > 1); the unfused graph passes. Expert-group MoE models do not fit Fermi-era cards anyway.
++    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc < GGML_CUDA_CC_KEPLER) {
++        return false;
++    }
++#endif // defined(GGML_CUDA_FERMI)
+     const int n_ops = (int) std::size(topk_moe_group_pattern);
+     if (node_idx + n_ops > cgraph->n_nodes) {
+         return false;
+-- 
+2.53.0
+

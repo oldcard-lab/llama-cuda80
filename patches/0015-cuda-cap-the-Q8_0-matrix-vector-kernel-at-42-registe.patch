@@ -1,0 +1,61 @@
+From 47e3284be5ceff1b886fc21389ded6312468fd5b Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 11:39:02 +0000
+Subject: [PATCH] cuda: cap the Q8_0 matrix-vector kernel at 42 registers on
+ Fermi
+
+The Q8_0 ws2 decode kernel compiles to 61-62 registers on sm_2x, which leaves room for four
+128-thread blocks per SM; profiling showed it latency-bound (occupancy 0.16, execution-dependency
+stalls 57%). Fermi builds launch it with __launch_bounds__(128, 6), which caps it at 42 registers
+with no spills: Q8_0 models decode 18-22% faster on a GTX 550 Ti and give identical perplexity.
+Capping the Q4_K and Q6_K kernels the same way made them slower, so they are unchanged.
+GGML_FERMI_Q8_MINB=1 selects the previous kernel. Kepler builds are unchanged.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 788c962..c5c9f6f 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -121,6 +121,22 @@ static bool ggml_cuda_kepler_mmv_q5_noshfl() {
+     return enabled;
+ }
+ 
++// Fermi (sm_2x): the Q8_0 ws2 kernel compiles to 61-62 registers, which keeps an SM at four 128-thread blocks.
++// __launch_bounds__(128, 6) caps it at 42 registers (no spills): six blocks per SM, and decode of Q8_0 models is
++// 18-22% faster on a GTX 550 Ti (2026-12-09; capping Q4_K vk2 or Q6_K d32 the same way made them slower, so only
++// Q8_0 is changed). Fermi builds use 6; GGML_FERMI_Q8_MINB=1 selects the unchanged kernel. Kepler is unaffected.
++static int ggml_cuda_fermi_q8_minb() {
++#ifdef GGML_CUDA_FERMI
++    static const int v = []() {
++        const char * e = std::getenv("GGML_FERMI_Q8_MINB");
++        return (e != nullptr && std::strcmp(e, "1") == 0) ? 1 : 6;
++    }();
++    return v;
++#else
++    return 1;
++#endif
++}
++
+ static mmvk_q8_0_variant ggml_cuda_kepler_mmv_q8_variant() {
+     static const mmvk_q8_0_variant variant = []() {
+         const char * env = std::getenv("GGML_CUDA_KEPLER_MMV_Q8");
+@@ -3894,7 +3910,13 @@ bool ggml_cuda_mul_mat_vec_kepler(
+ #define Q8WS2(MINB_, SH_) launch_mmvk_q8_0_ws2<MINB_, SH_>(src0_d, src1_d, dst_d, nb, nrows, stride_row_x, \
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream)
+-            if (q8_even_pairs_ok) {
++            if (ggml_cuda_fermi_q8_minb() == 6) {
++                if (q8_even_pairs_ok) {
++                    Q8WS2(6, true);
++                } else {
++                    Q8WS2(6, false);
++                }
++            } else if (q8_even_pairs_ok) {
+                 Q8WS2(1, true);
+             } else {
+                 Q8WS2(1, false);
+-- 
+2.53.0
+

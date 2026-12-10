@@ -1,0 +1,187 @@
+From 006af62134bbafe74487fef57c076b1d35454fbd Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 00:59:03 +0000
+Subject: [PATCH] cuda: Kepler matrix-vector kernels (mmvk) on Fermi
+
+The Kepler decode kernels in mmvk.cu dequantize to float and use FMA, so they
+need no dp4a and run on Fermi with the software shuffles. With
+GGML_CUDA_FERMI the dispatch gates admit compute capability 2.x as well:
+
+- Q3_K's texture-object path becomes a template switch; on sm_2x (no texture
+  objects) the same kernel reads y with plain global loads.
+- Q4_K's shared-y variant is sized against the device's per-block shared
+  memory, which on Fermi already excludes the software-shuffle buffer.
+- Kepler builds and Kepler devices take exactly the previous paths.
+
+GeForce GTX 550 Ti, token generation (llama-bench tg64):
+Qwen3-0.6B Q4_K_M 16.6 -> 30.2 t/s, LFM2.5-350M Q4_K_M 30.6 -> 57.2 t/s,
+Qwen3-0.6B Q8_0 16.2 -> 18.9 t/s. Decode perplexity now matches batched
+within 0.02% (Qwen3-0.6B Q4_K_M 15.0822 vs 15.0793 over 2 chunks of GPL-3).
+GGML_CUDA_KEPLER_MMV=0 turns the path off.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 57 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 46 insertions(+), 11 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index da4c90f..788c962 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -1,5 +1,6 @@
+ #include "mmvk.cuh"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <array>
+ #include <cctype>
+@@ -1614,6 +1615,7 @@ static __global__ void mul_mat_vec_q3_K_kepler_d32c(
+     }
+ }
+ 
++template <bool USE_TEXTURE = true>
+ __launch_bounds__(128)
+ static __global__ void mul_mat_vec_q3_K_kepler_d32c4r4t(
+         const block_q3_K * __restrict__ vx,
+@@ -1677,9 +1679,16 @@ static __global__ void mul_mat_vec_q3_K_kepler_d32c4r4t(
+         for (int col = 0; col < 2; ++col) {
+             const float4 * y4 = reinterpret_cast<const float4 *>(y_base + col * stride_column_y
+                 + QK_K * ib + 32 * (2 * (lane >> 3)) + 4 * (lane & 7));
+-            const int index = y_off + static_cast<int>(y4 - reinterpret_cast<const float4 *>(vy));
+-            const float4 y0 = tex1Dfetch<float4>(y_texture, index);
+-            const float4 y1 = tex1Dfetch<float4>(y_texture, index + 8);
++            float4 y0;
++            float4 y1;
++            if constexpr (USE_TEXTURE) {
++                const int index = y_off + static_cast<int>(y4 - reinterpret_cast<const float4 *>(vy));
++                y0 = tex1Dfetch<float4>(y_texture, index);
++                y1 = tex1Dfetch<float4>(y_texture, index + 8);
++            } else {
++                y0 = y4[0];
++                y1 = y4[8];
++            }
+             if (col == 0) {
+                 acc00 = q3_k_d32_dot8(w0, dsc01, 0, y0, y1, lane, acc00);
+                 acc01 = q3_k_d32_dot8(w1, dsc01, 16, y0, y1, lane, acc01);
+@@ -2113,6 +2122,7 @@ static void launch_mmvk_q3_k_d32c(
+         sample_ratio, stride_sample_x, stride_sample_y, y_texture, y_off, stride_sample_dst);
+ }
+ 
++template <bool USE_TEXTURE = true>
+ static void launch_mmvk_q3_k_d32c4r4t(
+         const block_q3_K * src0_d, const float * src1_d, float * dst_d,
+         const int nb, const int nrows, const int64_t stride_row_x,
+@@ -2121,14 +2131,14 @@ static void launch_mmvk_q3_k_d32c4r4t(
+         const uint3 sample_ratio, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
+         const int64_t ne2, const int64_t ne3, cudaStream_t stream,
+         const cudaTextureObject_t texture, const int y_off) {
+-    mmvk_trace(GGML_TYPE_Q3_K, "d32c4r4t", nrows, static_cast<int64_t>(nb) * QK_K);
++    mmvk_trace(GGML_TYPE_Q3_K, USE_TEXTURE ? "d32c4r4t" : "d32c4r4", nrows, static_cast<int64_t>(nb) * QK_K);
+     constexpr int rows_per_block = 16;
+     const unsigned int nblocks_x = static_cast<unsigned int>((static_cast<int64_t>(nrows) + rows_per_block - 1) / rows_per_block);
+     const dim3 block_nums(nblocks_x, static_cast<unsigned int>(ne2), static_cast<unsigned int>(ne3));
+     const dim3 block_dims(WARP_SIZE, 4, 1);
+     const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
+     ggml_cuda_kernel_launch(
+-        mul_mat_vec_q3_K_kepler_d32c4r4t,
++        mul_mat_vec_q3_K_kepler_d32c4r4t<USE_TEXTURE>,
+         launch_params,
+         src0_d, src1_d, dst_d,
+         nb, nrows, stride_row_x, stride_column_y, stride_column_dst,
+@@ -3017,6 +3027,15 @@ static bool ggml_cuda_kepler_mmv_enabled() {
+     return enabled;
+ }
+ 
++static bool mmvk_cc_supported(const int cc) {
++#if defined(GGML_CUDA_FERMI)
++    constexpr int min_cc = 200;
++#else
++    constexpr int min_cc = GGML_CUDA_CC_KEPLER;
++#endif
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= min_cc && cc < 500;
++}
++
+ static_assert(sizeof(block_iq3_xxs) == 98, "unexpected block_iq3_xxs size");
+ 
+ // One lane's 8 weights (sub-block ib32, group l) of one IQ3_XXS block times y, scaled: returns dot8 * db.
+@@ -3455,7 +3474,7 @@ bool ggml_cuda_should_use_mmvk(const ggml_tensor * src0, const ggml_tensor * src
+     GGML_UNUSED_VARS(src0, src1, dst, cc);
+     return false;
+ #else
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_KEPLER || cc >= 500) {
++    if (!mmvk_cc_supported(cc)) {
+         return false;
+     }
+     if (src0 != nullptr && src0->type == GGML_TYPE_IQ3_XXS && !ggml_cuda_kepler_mmv_iq3_enabled()) {
+@@ -3490,7 +3509,7 @@ bool ggml_cuda_mul_mat_vec_kepler(
+     // Exported entry point: re-check the device here too (not only in ggml_cuda_should_use_mmvk), so a
+     // new caller can never launch these sm_30 kernels on another architecture.
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_KEPLER || cc >= 500) {
++    if (!mmvk_cc_supported(cc)) {
+         return false;
+     }
+     if (!ggml_cuda_mmvk_shape_supported(src0, src1, dst)) {
+@@ -3552,7 +3571,7 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                     // r24: auto = d32c4r4t (y through the texture cache, 4 rows x 2 columns, 74 us/col at
+                     // 2048x2048 vs d32c<2> 90); "d32c2" selects the plain global-y kernel, "d32c2t" the 2-row one
+                     const bool want_plain = variant != nullptr && std::strcmp(variant, "d32c2") == 0;
+-                    const bool use_texture = !want_plain;
++                    const bool use_texture = !want_plain && cc >= GGML_CUDA_CC_KEPLER;
+                     bool launched_texture = false;
+                     if (use_texture) {
+                         const uint64_t extent_floats = static_cast<uint64_t>(dst->ne[3] - 1) * stride_sample_y
+@@ -3563,7 +3582,7 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                         if (extent_floats <= SIZE_MAX / sizeof(float)
+                                 && mmvk_q3k_texture(y_col, static_cast<size_t>(extent_floats) * sizeof(float), texture, y_off, stream)) {
+                             if (variant == nullptr || std::strcmp(variant, "d32c2t") != 0) {
+-                                launch_mmvk_q3_k_d32c4r4t(src0_d, y_col, dst_col, nb, nrows, stride_row_x,
++                                launch_mmvk_q3_k_d32c4r4t<true>(src0_d, y_col, dst_col, nb, nrows, stride_row_x,
+                                     stride_column_y, stride_column_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                                     sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream,
+                                     texture, y_off);
+@@ -3583,9 +3602,24 @@ bool ggml_cuda_mul_mat_vec_kepler(
+                         }
+                     }
+                     if (!launched_texture) {
++#if defined(GGML_CUDA_FERMI)
++                        if (cc < GGML_CUDA_CC_KEPLER
++                                && (variant == nullptr || std::strcmp(variant, "auto") == 0
++                                    || std::strcmp(variant, "d32c4r4t") == 0)) {
++                            launch_mmvk_q3_k_d32c4r4t<false>(src0_d, y_col, dst_col, nb, nrows, stride_row_x,
++                                stride_column_y, stride_column_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream,
++                                0, 0);
++                        } else {
++                            launch_mmvk_q3_k_d32c<2>(src0_d, y_col, dst_col, nb, nrows, stride_row_x,
++                                stride_column_y, stride_column_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream);
++                        }
++#else
+                         launch_mmvk_q3_k_d32c<2>(src0_d, y_col, dst_col, nb, nrows, stride_row_x,
+                             stride_column_y, stride_column_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream);
++#endif
+                     }
+                     col += 2;
+                 } else {
+@@ -3692,7 +3726,8 @@ bool ggml_cuda_mul_mat_vec_kepler(
+ 
+     if (src0->type == GGML_TYPE_Q4_K) {
+         const block_q4_K * src0_d = static_cast<const block_q4_K *>(src0->data);
+-        const bool q4_sy_fits = static_cast<size_t>(nb) * (QK_K + 8) * sizeof(float) <= MMVK_SY_SMEM_LIMIT;
++        const size_t q4_sy_smem_limit = std::min(MMVK_SY_SMEM_LIMIT, ggml_cuda_info().devices[ctx.device].smpb);
++        const bool q4_sy_fits = static_cast<size_t>(nb) * (QK_K + 8) * sizeof(float) <= q4_sy_smem_limit;
+         switch (ggml_cuda_kepler_mmv_q4k_variant()) {
+             case MMVK_Q4_K_SY:
+                 if (q4_sy_fits) {
+@@ -3889,7 +3924,7 @@ bool ggml_cuda_can_use_mmvk_attn(
+     GGML_UNUSED_VARS(src0, src1, dst, cc);
+     return false;
+ #else
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_KEPLER || cc >= 500 || !ggml_cuda_kepler_attn_enabled()) {
++    if (!mmvk_cc_supported(cc) || !ggml_cuda_kepler_attn_enabled()) {
+         return false;
+     }
+     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32)
+-- 
+2.53.0
+

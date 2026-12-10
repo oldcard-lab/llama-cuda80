@@ -1,0 +1,144 @@
+From 0c4a57f27d70196961351ad57aa1d255022413ea Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 20:56:31 +0000
+Subject: [PATCH] cuda: Fermi follow-ups to the series review
+
+- Q6_K f21 kernel: decide between 32-bit and 16-bit weight loads from bit 1
+  of the matrix base, computed once, and the block offset. Patch 0018 tested
+  every block's full address, which cost about 1% of decode speed.
+- quantize_mmq_q8_1 and quantize_mmq_few_q8_1: assert that the channel x
+  sample count fits one grid launch in z (65535 on every NVIDIA GPU), instead
+  of failing at launch with "invalid configuration argument".
+- ssm-scan, gla and wkv: compute the state and output offsets in 64 bits.
+- ggml_cuda_grid_x_capped: query the device grid limit once.
+---
+ ggml/src/ggml-cuda/common.cuh  | 3 ++-
+ ggml/src/ggml-cuda/gla.cu      | 2 +-
+ ggml/src/ggml-cuda/mmvk.cu     | 7 ++++---
+ ggml/src/ggml-cuda/quantize.cu | 3 +++
+ ggml/src/ggml-cuda/ssm-scan.cu | 2 +-
+ ggml/src/ggml-cuda/wkv.cu      | 8 ++++----
+ 6 files changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 7eb83cb..b1d1c5a 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1353,7 +1353,8 @@ static inline int64_t ggml_cuda_max_grid_x() {
+ // Blocks to launch in x for n_blocks of work: n_blocks itself from Kepler on, at most 65535 on Fermi.
+ // The kernel must then loop: for (int64_t b = blockIdx.x; b < n_blocks; b += gridDim.x).
+ static inline unsigned int ggml_cuda_grid_x_capped(int64_t n_blocks) {
+-    return (unsigned int) (n_blocks < ggml_cuda_max_grid_x() ? n_blocks : ggml_cuda_max_grid_x());
++    const int64_t max_x = ggml_cuda_max_grid_x(); // one device query, not two
++    return (unsigned int) (n_blocks < max_x ? n_blocks : max_x);
+ }
+ 
+ bool ggml_cuda_pool_debug_enabled();
+diff --git a/ggml/src/ggml-cuda/gla.cu b/ggml/src/ggml-cuda/gla.cu
+index d3d9250..2cf25bf 100644
+--- a/ggml/src/ggml-cuda/gla.cu
++++ b/ggml/src/ggml-cuda/gla.cu
+@@ -58,7 +58,7 @@ static __global__ void gated_linear_attn_f32(const int B, const int T, const int
+ 
+     #pragma unroll
+     for (int i = 0; i < head_size; i++) {
+-        dst[T * C + batch_i * state_size + head_i * head_size * head_size + i * head_size + tid] = state[i];
++        dst[(int64_t) T * C + batch_i * state_size + head_i * head_size * head_size + i * head_size + tid] = state[i];
+     }
+     }
+ }
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 0ce8803..0a7a6aa 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -2359,6 +2359,7 @@ static __global__ void mul_mat_vec_q6_K_fermi_f21(
+ 
+     const int tid = threadIdx.x, hwid = tid >> 4, it = tid & 15, ip = it >> 3, g = it & 7;
+     const uint32_t stride_bytes = static_cast<uint32_t>(stride_row_x) * 210u;
++    const uint32_t w_par = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(W)) & 2u; // W is at least 2-byte aligned
+     const int rpb = 8 * RP;
+     const int nbx = (nrows + rpb - 1) / rpb;
+     const int sc_shift = 8 * (g >> 2);
+@@ -2391,9 +2392,9 @@ static __global__ void mul_mat_vec_q6_K_fermi_f21(
+                 for (int r = 0; r < RP; ++r) {
+                     const uint32_t boff = roff[r] + static_cast<uint32_t>(tb + b) * 210u;
+                     const uint8_t * blk = W + boff;
+-                    // the address, not the offset: W itself is only 2-byte aligned for a view or channel/sample
+-                    // stride with an odd number of 210-byte blocks
+-                    if ((static_cast<uint32_t>(reinterpret_cast<uintptr_t>(blk)) & 2u) == 0) {
++                    // the address, not the offset, decides: W itself is only 2-byte aligned for a view or a
++                    // channel/sample stride with an odd number of 210-byte blocks (w_par = W's bit 1)
++                    if (((boff ^ w_par) & 2u) == 0) {
+                         const uint32_t * b32 = reinterpret_cast<const uint32_t *>(blk);
+                         L0[r] = b32[16 * ip + g];
+                         L1[r] = b32[16 * ip + 8 + g];
+diff --git a/ggml/src/ggml-cuda/quantize.cu b/ggml/src/ggml-cuda/quantize.cu
+index 22ee407..1385fed 100644
+--- a/ggml/src/ggml-cuda/quantize.cu
++++ b/ggml/src/ggml-cuda/quantize.cu
+@@ -585,6 +585,8 @@ void quantize_mmq_q8_1_cuda(
+ 
+     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
+     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
++    // grid z has no stride loop: more channel x sample pairs than one launch allows would fail at launch
++    GGML_ASSERT(ne2*ne3 <= 65535 && "quantize_mmq_q8_1: ne2*ne3 exceeds the grid z limit");
+     const dim3 num_blocks(ggml_cuda_grid_x_capped(ne1), block_num_y, ne2*ne3);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+     switch (mmq_get_q8_1_ds_layout(type_src0)) {
+@@ -666,6 +668,7 @@ void quantize_mmq_few_q8_1_cuda(
+ 
+     const int64_t block_num_y = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+     const int n_x = GGML_PAD(ne1, MMQ_FEW_NCOLS);
++    GGML_ASSERT(ne2*ne3 <= 65535 && "quantize_mmq_few_q8_1: ne2*ne3 exceeds the grid z limit");
+     const dim3 num_blocks(ggml_cuda_grid_x_capped(n_x), block_num_y, ne2*ne3);
+     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+diff --git a/ggml/src/ggml-cuda/ssm-scan.cu b/ggml/src/ggml-cuda/ssm-scan.cu
+index 558099c..5a51764 100644
+--- a/ggml/src/ggml-cuda/ssm-scan.cu
++++ b/ggml/src/ggml-cuda/ssm-scan.cu
+@@ -605,7 +605,7 @@ __global__ void ssm_ssd_scale_state_kernel(
+     const float cs_last = cs[cs_seq_off + (chunk_offset + chunk_len - 1) * n_head + h] - cs_base;
+     const float decay_total = __expf(A_h * cs_last);
+ 
+-    const int off = s * state_per_head * n_head + h * state_per_head + idx;
++    const int64_t off = s * state_per_head * n_head + h * state_per_head + idx;
+     s_cur[off] *= decay_total;
+     }
+     }
+diff --git a/ggml/src/ggml-cuda/wkv.cu b/ggml/src/ggml-cuda/wkv.cu
+index 3c59df9..03cae5d 100644
+--- a/ggml/src/ggml-cuda/wkv.cu
++++ b/ggml/src/ggml-cuda/wkv.cu
+@@ -62,7 +62,7 @@ static __global__ void rwkv_wkv_f32(const int B, const int T, const int C, const
+ 
+     #pragma unroll
+     for (int i = 0; i < head_size; i++) {
+-        dst[T * C + batch_i * state_size + head_i * head_size * head_size + i * head_size + tid] = state[i];
++        dst[(int64_t) T * C + batch_i * state_size + head_i * head_size * head_size + i * head_size + tid] = state[i];
+     }
+     }
+ }
+@@ -138,7 +138,7 @@ static __global__ void rwkv_wkv7_f32(const int B, const int T, const int C, cons
+ 
+     #pragma unroll
+     for (int i = 0; i < head_size; i++) {
+-        dst[T * C + batch_i * state_size + head_i * head_size * head_size + tid * head_size + i] = state[i];
++        dst[(int64_t) T * C + batch_i * state_size + head_i * head_size * head_size + tid * head_size + i] = state[i];
+     }
+     }
+ }
+@@ -187,8 +187,8 @@ rwkv_wkv7_f32_t1_warp_row(const int T, const int C, const int H, const float * r
+     const float st1 = s1 * _w[lane + half_head] + _k[lane + half_head] * vt + sa * _b[lane + half_head];
+     const float y   = warp_reduce_sum(st0 * _r[lane] + st1 * _r[lane + half_head]);
+ 
+-    dst[T * C + state_base + lane]             = st0;
+-    dst[T * C + state_base + lane + half_head] = st1;
++    dst[(int64_t) T * C + state_base + lane]             = st0;
++    dst[(int64_t) T * C + state_base + lane + half_head] = st1;
+ 
+     if (lane == 0) {
+         dst[t] = y;
+-- 
+2.53.0
+

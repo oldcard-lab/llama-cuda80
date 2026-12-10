@@ -1,0 +1,408 @@
+From 3cb5ff38432858941e8a783fc31011495758f88d Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 00:13:10 +0000
+Subject: [PATCH 10/11] cuda: Fermi (sm_21) port with CUDA 8.0 and clang
+
+Build the series for Fermi GPUs (compute capability 2.x) with the CUDA 8.0
+runtime and cuBLAS, clang as the CUDA compiler, and -DGGML_CUDA_FERMI:
+
+- vendors/fermi_shfl.h: software warp shuffles through shared memory (Fermi
+  has no SHFL instruction), one row per warp. It replaces the fallback that
+  returned the calling lane's own value. Legacy __shfl* names map to it.
+- tex1Dfetch on texture objects traps on sm_2x; only the Kepler kernels use
+  it and they are not dispatched below compute capability 3.0.
+- The CUDA <= 8.0 host __float2half and hand-packed half paths apply only
+  without the CUDA 9+ fp16 classes, which the Fermi toolkit setup provides.
+- cublasLt is included and linked only from CUDA 10.1.
+- Shims for cudaStreamBeginCapture (graphs are off) and
+  cudaFuncSetAttribute (callers treat failure as "kernel unavailable").
+- common.cuh warp reductions take the shuffle path on sm_2x.
+---
+ ggml/src/ggml-cuda/CMakeLists.txt       |   6 +-
+ ggml/src/ggml-cuda/common.cuh           |  16 +--
+ ggml/src/ggml-cuda/cpy-utils.cuh        |  12 +-
+ ggml/src/ggml-cuda/vendors/cuda.h       |  33 ++++-
+ ggml/src/ggml-cuda/vendors/fermi_shfl.h | 154 ++++++++++++++++++++++++
+ 5 files changed, 205 insertions(+), 16 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/vendors/fermi_shfl.h
+
+diff --git a/ggml/src/ggml-cuda/CMakeLists.txt b/ggml/src/ggml-cuda/CMakeLists.txt
+index 25adb2a..ca97f52 100644
+--- a/ggml/src/ggml-cuda/CMakeLists.txt
++++ b/ggml/src/ggml-cuda/CMakeLists.txt
+@@ -245,7 +245,11 @@ if (CUDAToolkit_FOUND)
+             endif()
+         endif()
+     else()
+-        target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
++        if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "10.1")
++            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
++        else()
++            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas)  # no cublasLt before CUDA 10.1
++        endif()
+     endif()
+ 
+     if (GGML_CUDA_NO_VMM)
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 28809cf..988f787 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -484,7 +484,7 @@ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+     return __reduce_add_sync(0xffffffff, x);
+-#elif __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#elif __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         x += __shfl_xor_sync(0xffffffff, x, offset, width);
+@@ -498,7 +498,7 @@ static __device__ __forceinline__ int warp_reduce_sum(int x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float warp_reduce_sum(float x) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         x += __shfl_xor_sync(0xffffffff, x, offset, width);
+@@ -512,7 +512,7 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         a.x += __shfl_xor_sync(0xffffffff, a.x, offset, width);
+@@ -545,7 +545,7 @@ static __device__ __forceinline__ int warp_reduce_all(int x) {
+     if (width == ggml_cuda_get_physical_warp_size()) {
+         return __all_sync(0xffffffff, x);
+     } else {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+         for (int offset = width/2; offset > 0; offset >>= 1) {
+             x = __shfl_xor_sync(0xffffffff, x, offset, width) && x;
+@@ -563,7 +563,7 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+     if (width == ggml_cuda_get_physical_warp_size()) {
+         return __any_sync(0xffffffff, x);
+     } else {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+         for (int offset = width/2; offset > 0; offset >>= 1) {
+             x = __shfl_xor_sync(0xffffffff, x, offset, width) || x;
+@@ -578,7 +578,7 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float warp_reduce_max(float x) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+ #pragma unroll
+     for (int offset = width/2; offset > 0; offset >>= 1) {
+         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, width));
+@@ -592,7 +592,7 @@ static __device__ __forceinline__ float warp_reduce_max(float x) {
+ 
+ template<typename T, int width = WARP_SIZE>
+ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+     const int lane_id = threadIdx.x % width;
+ #pragma unroll
+     for (int offset = 1; offset < width; offset <<= 1) {
+@@ -610,7 +610,7 @@ static __device__ __forceinline__ T warp_prefix_inclusive_sum(T x) {
+ 
+ template<int width = WARP_SIZE>
+ static __device__ __forceinline__ float2 warp_prefix_inclusive_sum(float2 a) {
+-#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_KEPLER || defined(GGML_CUDA_FERMI)
+     const int lane_id = threadIdx.x % width;
+ #pragma unroll
+     for (int offset = 1; offset < width; offset <<= 1) {
+diff --git a/ggml/src/ggml-cuda/cpy-utils.cuh b/ggml/src/ggml-cuda/cpy-utils.cuh
+index 8b0549f..e9dee3c 100644
+--- a/ggml/src/ggml-cuda/cpy-utils.cuh
++++ b/ggml/src/ggml-cuda/cpy-utils.cuh
+@@ -29,7 +29,7 @@ static __device__ void quantize_f32_q4_0_block(const float * __restrict__ x, blo
+     const float d  = vmax / -8;
+     const float id = d ? 1.0f/d : 0.0f;
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->d = d;
+     #else
+     y->d = __float2half(d);
+@@ -60,7 +60,7 @@ static __device__ void quantize_f32_q4_1_block(const float * __restrict__ x, blo
+     const float d  = (vmax - vmin) / ((1 << 4) - 1);
+     const float id = d ? 1.0f/d : 0.0f;
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->dm.x = d;
+     y->dm.y = vmin;
+     #else
+@@ -94,7 +94,7 @@ static __device__ void quantize_f32_q5_0_block(const float * __restrict__ x, blo
+     const float d  = vmax / -16;
+     const float id = d ? 1.0f/d : 0.0f;
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->d = d;
+     #else
+     y->d = __float2half(d);
+@@ -128,7 +128,7 @@ static __device__ void quantize_f32_q5_1_block(const float * __restrict__ x, blo
+     const float d  = (max - min) / 31;
+     const float id = d ? 1.0f/d : 0.0f;
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->dm.x = d;
+     y->dm.y = min;
+     #else
+@@ -161,7 +161,7 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
+     const float d = amax / ((1 << 7) - 1);
+     const float id = d ? 1.0f/d : 0.0f;
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->d = d;
+     #else
+     y->d = __float2half(d);
+@@ -203,7 +203,7 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
+         sumq2 += w0*v0*v0 + w1*v1*v1;
+     }
+ 
+-    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION)
++    #if CUDART_VERSION > 8000 || !defined(CUDART_VERSION) || defined(__CUDA_FP16_HPP__)
+     y->d = sumq2 > 0 ? sumqx/sumq2 : d;
+     #else
+     y->d = __float2half(sumq2 > 0 ? sumqx/sumq2 : d);
+diff --git a/ggml/src/ggml-cuda/vendors/cuda.h b/ggml/src/ggml-cuda/vendors/cuda.h
+index 603f86e..de90a92 100644
+--- a/ggml/src/ggml-cuda/vendors/cuda.h
++++ b/ggml/src/ggml-cuda/vendors/cuda.h
+@@ -7,7 +7,9 @@
+ #include <cuda_runtime.h>
+ #include <cuda.h>
+ #include <cublas_v2.h>
++#if CUDART_VERSION >= 10010
+ #include <cublasLt.h>
++#endif
+ 
+ #if CUDART_VERSION >= 7050
+   #include <cuda_fp16.h>
+@@ -69,6 +71,17 @@
+ 	#define CUBLAS_GEMM_DEFAULT_TENSOR_OP CUBLAS_GEMM_DFALT
+ #endif // CUDART_VERSION < 9000
+ 
++#if CUDART_VERSION < 10000
++  #define cudaStreamCaptureModeRelaxed 0
++  static inline cudaError_t ggml_cuda_no_stream_capture(cudaStream_t, int) { return cudaErrorNotSupported; }
++  #define cudaStreamBeginCapture ggml_cuda_no_stream_capture
++#endif // CUDART_VERSION < 10000
++#if CUDART_VERSION < 9000
++  #define cudaFuncAttributeMaxDynamicSharedMemorySize 0
++  // A function, not a macro: callers pass template-ids whose commas would split macro arguments.
++  template <typename F> static inline cudaError_t cudaFuncSetAttribute(F, int, int) { return cudaErrorNotSupported; }
++#endif // CUDART_VERSION < 9000
++
+ #if CUDART_VERSION < 11010
+   // cudaStreamWaitEvent(stream, event) suggest legacy coding style: cudaStreamWaitEvent(stream, event, 0)
+ #endif
+@@ -79,6 +92,24 @@
+ // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-shfl
+ #if (CUDART_VERSION >= 9000) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 300)
+   // native __*_sync
++#elif defined(GGML_CUDA_FERMI) && (CUDART_VERSION < 9000) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 300)
++  // Fermi (sm_2x) has no SHFL instruction: software shuffles through shared memory, one row per warp.
++  // With CUDA < 9 both the host and the device pass need these names (see fermi_shfl.h).
++  #include "fermi_shfl.h"
++  // Pre-CUDA 9 names used by the Kepler kernels (mmvk.cu, never dispatched below Kepler at run time).
++  #define __shfl(var, ...)      ggml_fermi_shfl::shfl(0xffffffffu, var, __VA_ARGS__)
++  #define __shfl_up(var, ...)   ggml_fermi_shfl::shfl_up(0xffffffffu, var, __VA_ARGS__)
++  #define __shfl_down(var, ...) ggml_fermi_shfl::shfl_down(0xffffffffu, var, __VA_ARGS__)
++  #define __shfl_xor(var, ...)  ggml_fermi_shfl::shfl_xor(0xffffffffu, var, __VA_ARGS__)
++  #if defined(__CUDA_ARCH__)
++    // Texture objects (bindless textures) need sm_30. Only the Kepler kernels fetch through them, and those are
++    // never dispatched below Kepler; on sm_2x the fetch traps if it is ever reached.
++    template <typename T> static __device__ __forceinline__ T ggml_fermi_no_tex1Dfetch(cudaTextureObject_t, int) {
++      __trap();
++      return T();
++    }
++    #define tex1Dfetch ggml_fermi_no_tex1Dfetch
++  #endif
+ #elif (CUDART_VERSION >= 4010) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 300 && __CUDA_ARCH__ < 700))
+   #define __shfl_sync(mask,var,srcLane)           __shfl(var,srcLane)
+   #define __shfl_sync(mask,var,srcLane,width)     __shfl(var,srcLane,width)
+@@ -112,7 +143,7 @@
+   #pragma message("maybe in run using '__ballot' can logical error")
+ #endif
+ 
+-#if CUDART_VERSION <= 8000
++#if CUDART_VERSION <= 8000 && !defined(__CUDA_FP16_HPP__) // CUDA 9+ fp16 classes (Fermi overlay) provide these
+ static __host__ __forceinline__ __half __float2half(const float a){ // fill.cu:(void __cdecl ggml_cuda_op_fill(struct ggml_backend_cuda_context &, struct ggml_tensor *))
+   __half ret;
+   #if __cplusplus > 202002L //C++23
+diff --git a/ggml/src/ggml-cuda/vendors/fermi_shfl.h b/ggml/src/ggml-cuda/vendors/fermi_shfl.h
+new file mode 100644
+index 0000000..f9251cf
+--- /dev/null
++++ b/ggml/src/ggml-cuda/vendors/fermi_shfl.h
+@@ -0,0 +1,154 @@
++// Software warp shuffles for GPUs without the SHFL instruction (Fermi, sm_2x).
++//
++// Replacement for the `#else // AI code` block in 6uO-ggml-1.1.1.patch
++// (ggml/src/ggml-cuda/vendors/cuda.h). Fermi and Kepler execute a warp in
++// lockstep, so lanes exchange values through shared memory without a barrier.
++// The mask argument is ignored: with pre-Volta semantics, lanes that execute
++// the call take part. Every source lane a lane reads must execute the same
++// call, or the result is undefined, as with the hardware instruction; a lane
++// that does not store can leave stale shared memory to be returned. __syncwarp
++// is a memory fence only, not a reconvergence point.
++//
++// The static shared-memory cost is 32 warps x GGML_FERMI_SHFL_CHUNK words x
++// 4 bytes. GGML_FERMI_SHFL_CHUNK defaults to 8 (1 KiB): only this setting
++// keeps the largest ggml fattn-tile FP32 kernel under Fermi's 48 KiB limit
++// (47,360 B kernel allocation + 1,024 B emulation buffer). Values 16 and 32
++// are available for testing. ggml launch sites that size dynamic shared
++// memory against the full limit (softmax, cross-entropy-loss, mmid) must
++// subtract this static shared-memory allocation.
++// The buffer has one row per warp, up to 32 warps (1024 threads) per block.
++//
++// Integration: include this in the ggml `vendors/cuda.h` branch for GPUs
++// without SHFL. CUDA < 9.0 has no __shfl_*_sync or __syncwarp declarations,
++// so clang builds must provide these names in the host pass too, where
++// __CUDA_ARCH__ is undefined. Do not include this header in sm_30+ device
++// passes, which have hardware SHFL support.
++//
++// What v2 fixes:
++// - The shared buffer is reduced from 4 KiB to 1 KiB by default while keeping
++//   a row per warp. Chunked lane stores and source loads exchange in 4 passes.
++// - Compiler memory barriers surround every chunk load phase, keeping clang
++//   from moving or duplicating volatile shared accesses across the phases.
++// - Every helper has internal linkage, avoiding shared-symbol linkage issues
++//   with separable device compilation.
++// - The mask, undefined-source-lane, and fence-only syncwarp contracts are
++//   explicit; shuffle values travel as 32-bit words for plain value
++//   types up to 16 bytes (including values smaller than one word).
++// - The buffer size is configurable with GGML_FERMI_SHFL_CHUNK.
++#pragma once
++
++#include <string.h>
++
++// No std::is_trivially_copyable check: CUDA 10.2's own __half2 fails that trait
++// (it declares its copy operations), although it is a plain 4-byte bit container
++// that the hardware shuffle moves the same way. T must still be a plain value type.
++
++#ifndef GGML_FERMI_SHFL_CHUNK
++#define GGML_FERMI_SHFL_CHUNK 8
++#endif
++
++#if defined(__CUDACC__)
++
++namespace ggml_fermi_shfl {
++
++static_assert(GGML_FERMI_SHFL_CHUNK == 8 || GGML_FERMI_SHFL_CHUNK == 16 ||
++                  GGML_FERMI_SHFL_CHUNK == 32,
++              "GGML_FERMI_SHFL_CHUNK must be 8, 16, or 32");
++
++static __device__ __forceinline__ unsigned linear_tid() {
++    return threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
++}
++
++static __device__ __forceinline__ volatile unsigned * warp_row() {
++    __shared__ unsigned buf[32][GGML_FERMI_SHFL_CHUNK];
++    return buf[linear_tid() >> 5];
++}
++
++// Read word `i` of `var` from lane `src` of the calling warp. Every lane
++// participating in this call stores in its chunk's pass, then source lanes
++// load in the corresponding pass. Empty volatile asm barriers are convergent
++// in clang's LLVM IR, stopping LLVM from moving or duplicating the shared
++// accesses across them. They emit no PTX, so ptxas-level ordering relies on
++// volatile accesses and warp lockstep; sm_2x SASS has not yet been inspected.
++template <typename T>
++static __device__ __forceinline__ T exchange(T var, int src) {
++    static_assert(sizeof(T) <= 16, "shuffle emulation supports types up to 16 bytes");
++    constexpr int words = (sizeof(T) + 3) / 4;
++    unsigned in[words] = {};
++    unsigned out[words] = {};
++    memcpy(in, &var, sizeof(T));
++    volatile unsigned * row = warp_row();
++    const unsigned lane = linear_tid() & 31;
++    asm volatile("" ::: "memory");
++#pragma unroll
++    for (int i = 0; i < words; ++i) {
++#pragma unroll
++        for (int c = 0; c < 32 / GGML_FERMI_SHFL_CHUNK; ++c) {
++            if ((int)(lane / GGML_FERMI_SHFL_CHUNK) == c) {
++                row[lane % GGML_FERMI_SHFL_CHUNK] = in[i];
++            }
++            asm volatile("" ::: "memory");
++            if (src >= 0 && src < 32 && src / GGML_FERMI_SHFL_CHUNK == c) {
++                out[i] = row[src % GGML_FERMI_SHFL_CHUNK];
++            }
++            asm volatile("" ::: "memory");
++        }
++    }
++    T ret;
++    memcpy(&ret, out, sizeof(T));
++    return ret;
++}
++
++static __device__ __forceinline__ bool valid_width(int width) {
++    return width > 0 && width <= 32 && (width & (width - 1)) == 0;
++}
++
++template <typename T>
++static __device__ __forceinline__ T shfl(unsigned, T var, int srcLane, int width = 32) {
++    if (!valid_width(width)) { return var; }
++    const int lane = linear_tid() & 31;
++    return exchange(var, (lane & ~(width - 1)) + (srcLane & (width - 1)));
++}
++
++template <typename T>
++static __device__ __forceinline__ T shfl_up(unsigned, T var, unsigned delta, int width = 32) {
++    if (!valid_width(width)) { return var; }
++    const int lane = linear_tid() & 31;
++    delta &= 31; // the SHFL instruction uses the low 5 bits
++    const int src = (lane & (width - 1)) - (int) delta;
++    return exchange(var, src < 0 ? lane : lane - (int) delta);
++}
++
++template <typename T>
++static __device__ __forceinline__ T shfl_down(unsigned, T var, unsigned delta, int width = 32) {
++    if (!valid_width(width)) { return var; }
++    const int lane = linear_tid() & 31;
++    delta &= 31;
++    const int src = (lane & (width - 1)) + (int) delta;
++    return exchange(var, src >= width ? lane : lane + (int) delta);
++}
++
++template <typename T>
++static __device__ __forceinline__ T shfl_xor(unsigned, T var, int laneMask, int width = 32) {
++    if (!valid_width(width)) { return var; }
++    const int lane = linear_tid() & 31;
++    const int src = lane ^ (laneMask & 31);
++    const int group_end = (lane & ~(width - 1)) + width;
++    return exchange(var, src >= group_end ? lane : src);
++}
++
++static __device__ __forceinline__ void syncwarp(unsigned = 0xffffffffu) {
++    __threadfence_block();
++}
++
++} // namespace ggml_fermi_shfl
++
++#if !defined(GGML_FERMI_SHFL_NO_GLOBAL_NAMES)
++#define __shfl_sync      ggml_fermi_shfl::shfl
++#define __shfl_up_sync   ggml_fermi_shfl::shfl_up
++#define __shfl_down_sync ggml_fermi_shfl::shfl_down
++#define __shfl_xor_sync  ggml_fermi_shfl::shfl_xor
++#define __syncwarp       ggml_fermi_shfl::syncwarp
++#endif
++
++#endif // __CUDACC__
+-- 
+2.53.0
+

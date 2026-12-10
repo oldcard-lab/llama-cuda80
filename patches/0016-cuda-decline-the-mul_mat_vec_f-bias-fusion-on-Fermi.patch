@@ -1,0 +1,60 @@
+From 50100d12a041df74195b4eae34fcfcc96c50bac6 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 12:59:51 +0000
+Subject: [PATCH] cuda: decline the mul_mat_vec_f + bias fusion on Fermi
+
+On sm_2x the fused F16 matrix-vector + bias kernel returns wrong results once a thread loops over
+more than one column chunk (rows longer than 512): test-backend-ops MUL_MAT_FUSION with a bias and no
+gate fails with NMSE 0.3-1.05 at whisper shapes, and whisper small.en (F16) decodes to garbage. The
+unfused matrix-vector + ADD is correct, so GGML_CUDA_FERMI builds decline this fusion on compute
+capability 2.x. Kepler and newer are unchanged.
+
+Also adds MUL_MAT_FUSION cases with a bias and no gate at whisper base/small shapes.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  8 ++++++++
+ tests/test-backend-ops.cpp      | 10 ++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index ef53a4c..a20e61a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2691,6 +2691,14 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
+ 
+     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
++#if defined(GGML_CUDA_FERMI)
++    // On sm_2x the fused mul_mat_vec_f (matrix-vector + bias) gives wrong results for F16 weights once a thread loops
++    // over more than one column chunk (rows longer than 512; test-backend-ops MUL_MAT_FUSION with_bias, whisper
++    // small.en decoding to "!!!"); the unfused matrix-vector + ADD is correct. Decline these fusions on Fermi.
++    if (cc < GGML_CUDA_CC_KEPLER) {
++        return false;
++    }
++#endif // defined(GGML_CUDA_FERMI)
+     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0, cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
+ 
+     if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], cc, warp_size, is_mul_mat_id ? src1->ne[2] : src1->ne[1])) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 3abdff5..da78ac9 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13203,6 +13203,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+             true, 16, 8, b, false, true, false));
+     }
+ 
++    // Matrix-vector + bias with no gate at whisper base/small shapes (rows of 512..3072, 51864-row vocabulary head):
++    // the fused F16 path once failed on Fermi for rows longer than one column chunk
++    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
++        for (auto nk : std::vector<std::array<int64_t, 2>>{{512, 512}, {768, 768}, {2304, 768}, {3072, 768}, {768, 3072},
++                                                            {2048, 512}, {512, 2048}, {51864, 768}, {51864, 512}}) {
++            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, nk[0], nk[1],
++                false, 1, 1, false, true, false, false, { 1, 1 }));
++        }
++    }
++
+     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
+     // columns on both sides of the 8 and 16 column tiles
+     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+-- 
+2.53.0
+

@@ -1,0 +1,261 @@
+From f93bbcf3365f5d50d17f70ac3fa2b8dd575b0b0e Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 16:38:53 +0000
+Subject: [PATCH] cuda: shuffle-free Q6_K matrix-vector kernel for Fermi (f21)
+
+On sm_2x there is no SHFL instruction: every warp shuffle is emulated with a
+shared-memory store and load. The Kepler-tuned Q6_K decode kernel (d32) uses
+about 10.5 instructions per weight on sm_21, a dozen of them emulated
+shuffles, and spills registers inside its loop.
+
+f21 gives each 16-lane half-warp four rows. Each lane covers 16 weights of a
+256-weight super-block. y and per-lane sums of four y values are staged in
+shared memory once per four-block tile, laid out so that the two half-warps
+read the same addresses. Each 6-bit quant becomes 128 + q with one byte
+permute into the mantissa of 128.0f, and the staged -160 * sum(y) removes the
+offset, so there is no per-weight conversion. The final reduction goes
+through shared memory, with no shuffles. Blocks that are only 2-byte aligned
+are loaded as 16-bit pairs.
+
+On a GTX 550 Ti, the 151936 x 1024 vocabulary head of Qwen3-0.6B drops from
+11.0 to 6.8 ms. Decode of Q4_K_M models, whose output and ffn_down tensors are
+Q6_K, is 6-10% faster. test-backend-ops MUL_MAT passes, and decode
+perplexity matches d32 within noise.
+
+f21 is the default in Fermi builds (GGML_CUDA_FERMI), used when y is 16-byte
+aligned. GGML_CUDA_KEPLER_MMV_Q6K=d32 selects the previous kernels. Kepler
+and newer builds do not compile it.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 187 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 185 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index c5c9f6f..3e68143 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -71,7 +71,7 @@ static void mmvk_trace_stock(const ggml_type type, const char * reason, const in
+ //   whatever the variant except "off"
+ // - GGML_CUDA_KEPLER_MMV_Q4K: "auto", "vk2", "sy"
+ // - GGML_CUDA_KEPLER_MMV_Q5K: "auto", "q5vk2", "q5vk2r2", "q5vk2r4ys", "off"
+-// - GGML_CUDA_KEPLER_MMV_Q6K: "auto", "d32"
++// - GGML_CUDA_KEPLER_MMV_Q6K: "auto", "d32" (Fermi builds: "auto" and "f21" use the f21 kernel, "d32" the previous ones)
+ // - GGML_CUDA_KEPLER_MMV_Q8: "auto", "ws", "ws2"
+ // - GGML_CUDA_KEPLER_MMV_IQ3: "auto" (default/g32), "g32", "sb", "off" (stock)
+ enum mmvk_q4_k_variant {
+@@ -83,6 +83,7 @@ enum mmvk_q4_k_variant {
+ enum mmvk_q6_k_variant {
+     MMVK_Q6_K_AUTO = 0,
+     MMVK_Q6_K_D32,
++    MMVK_Q6_K_F21, // Fermi only (GGML_CUDA_FERMI builds)
+ };
+ 
+ enum mmvk_q8_0_variant {
+@@ -183,8 +184,13 @@ static mmvk_q6_k_variant ggml_cuda_kepler_mmv_q6k_variant() {
+         if (std::strcmp(env, "d32") == 0) {
+             return MMVK_Q6_K_D32;
+         }
++#if defined(GGML_CUDA_FERMI)
++        if (std::strcmp(env, "f21") == 0) {
++            return MMVK_Q6_K_F21;
++        }
++#endif // defined(GGML_CUDA_FERMI)
+         GGML_LOG_WARN("%s: unknown GGML_CUDA_KEPLER_MMV_Q6K=\"%s\", using auto "
+-                      "(valid: auto d32)\n", __func__, env);
++                      "(valid: auto d32; Fermi builds also f21)\n", __func__, env);
+         return MMVK_Q6_K_AUTO;
+     }();
+     return variant;
+@@ -2320,6 +2326,164 @@ static void launch_mmvk_q6_k_d32(
+     }
+ }
+ 
++#if defined(GGML_CUDA_FERMI)
++// Fermi (sm_2x) Q6_K decode kernel without shuffles (2026-12-09). On sm_21 every __shfl is a shared store + load,
++// and d32 spends ~10.5 instructions per weight. f21 gives each half-warp RP rows, stages y (and per-lane 4-value
++// y sums) in shared memory once per 4-block tile, and turns each 6-bit quant into 128 + q with one PRMT into the
++// mantissa of 128.0f; the -160 * sum(y) term removes the offset. GTX 550 Ti: the 151936 x 1024 vocabulary head
++// 11.0 -> 6.8 ms, tg64 of Q4_K_M models (Q6_K output/ffn_down) 6-10% faster. A Q4_K kernel built the same way
++// was 5-14% slower than vk2 and was dropped.
++static __device__ __forceinline__ float f21_h2f(const uint16_t h) {
++    float f;
++    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
++    return f;
++}
++
++template <int RP>
++__launch_bounds__(128)
++static __global__ void mul_mat_vec_q6_K_fermi_f21(
++        const block_q6_K * __restrict__ vx, const float * __restrict__ vy, float * __restrict__ dst,
++        const int nb, const int nrows, const int64_t stride_row_x,
++        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
++        const uint3 sample_ratio,  const int64_t stride_sample_x,  const int64_t stride_sample_y,  const int64_t stride_sample_dst) {
++    constexpr int TB = 4;
++    __shared__ float4 sy4[TB * 4 * 16];
++    __shared__ float  ss[TB * 4 * 16];
++    __shared__ float  red[8 * RP][17];
++
++    const uint32_t channel_x = fastdiv(blockIdx.y, channel_ratio);
++    const uint32_t sample_x  = fastdiv(blockIdx.z, sample_ratio);
++    const uint8_t * W = reinterpret_cast<const uint8_t *>(vx + sample_x * stride_sample_x + channel_x * stride_channel_x);
++    const float   * y = vy  + blockIdx.z * stride_sample_y   + blockIdx.y * stride_channel_y;
++    float         * d = dst + blockIdx.z * stride_sample_dst + blockIdx.y * stride_channel_dst;
++
++    const int tid = threadIdx.x, hwid = tid >> 4, it = tid & 15, ip = it >> 3, g = it & 7;
++    const uint32_t stride_bytes = static_cast<uint32_t>(stride_row_x) * 210u;
++    const int rpb = 8 * RP;
++    const int nbx = (nrows + rpb - 1) / rpb;
++    const int sc_shift = 8 * (g >> 2);
++    for (int bx = blockIdx.x; bx < nbx; bx += gridDim.x) {
++        uint32_t roff[RP];
++        float acc[RP];
++#pragma unroll
++        for (int r = 0; r < RP; ++r) {
++            const int row = min(bx * rpb + hwid * RP + r, nrows - 1);
++            roff[r] = static_cast<uint32_t>(row) * stride_bytes;
++            acc[r] = 0.0f;
++        }
++#pragma unroll 1
++        for (int tb = 0; tb < nb; tb += TB) {
++            const int nt = min(TB, nb - tb);
++            __syncthreads();
++            for (int c = tid; c < nt * 64; c += 128) {
++                const float4 v = reinterpret_cast<const float4 *>(y)[tb * 64 + c];
++                const int b = c >> 6, w4 = c & 63, ipp = w4 >> 5, grp = (w4 >> 3) & 3, gg = w4 & 7;
++                const int idx = (b * 4 + grp) * 16 + ipp * 8 + gg;
++                sy4[idx] = v;
++                ss[idx]  = -160.0f * ((v.x + v.y) + (v.z + v.w));
++            }
++            __syncthreads();
++#pragma unroll 1
++            for (int b = 0; b < nt; ++b) {
++                uint32_t L0[RP], L1[RP], H[RP], S0[RP], S1[RP];
++                float D[RP], bs[RP];
++#pragma unroll
++                for (int r = 0; r < RP; ++r) {
++                    const uint32_t boff = roff[r] + static_cast<uint32_t>(tb + b) * 210u;
++                    const uint8_t * blk = W + boff;
++                    if ((boff & 2u) == 0) {
++                        const uint32_t * b32 = reinterpret_cast<const uint32_t *>(blk);
++                        L0[r] = b32[16 * ip + g];
++                        L1[r] = b32[16 * ip + 8 + g];
++                        H[r]  = b32[32 + 8 * ip + g];
++                        S0[r] = b32[48 + 2 * ip];
++                        S1[r] = b32[49 + 2 * ip];
++                    } else {
++                        const uint16_t * b16 = reinterpret_cast<const uint16_t *>(blk);
++                        L0[r] = (uint32_t) b16[32 * ip + 2 * g]      | ((uint32_t) b16[32 * ip + 2 * g + 1] << 16);
++                        L1[r] = (uint32_t) b16[32 * ip + 16 + 2 * g] | ((uint32_t) b16[32 * ip + 16 + 2 * g + 1] << 16);
++                        H[r]  = (uint32_t) b16[64 + 16 * ip + 2 * g] | ((uint32_t) b16[64 + 16 * ip + 2 * g + 1] << 16);
++                        S0[r] = (uint32_t) b16[96 + 4 * ip]          | ((uint32_t) b16[97 + 4 * ip] << 16);
++                        S1[r] = (uint32_t) b16[98 + 4 * ip]          | ((uint32_t) b16[99 + 4 * ip] << 16);
++                    }
++                    S0[r] >>= sc_shift;
++                    S1[r] >>= sc_shift;
++                    D[r]  = f21_h2f(reinterpret_cast<const uint16_t *>(blk)[104]);
++                    bs[r] = 0.0f;
++                }
++#pragma unroll
++                for (int grp = 0; grp < 4; ++grp) {
++                    const int idx = (b * 4 + grp) * 16 + it;
++                    const float4 yv = sy4[idx];
++                    const float  s4 = ss[idx];
++#pragma unroll
++                    for (int r = 0; r < RP; ++r) {
++                        uint32_t lo = (grp & 1) ? L1[r] : L0[r];
++                        if (grp >= 2) {
++                            lo >>= 4;
++                        }
++                        const uint32_t q = (lo & 0x0F0F0F0Fu) | (((H[r] >> (2 * grp)) & 0x03030303u) << 4);
++                        // byte k of q is a 6-bit quant; PRMT puts it in mantissa bits 16..21 of 128.0f -> 128 + q_k
++                        const float f0 = __uint_as_float(__byte_perm(q, 0x43000000u, 0x7044u));
++                        const float f1 = __uint_as_float(__byte_perm(q, 0x43000000u, 0x7144u));
++                        const float f2 = __uint_as_float((q & 0x003F0000u) | 0x43000000u);
++                        const float f3 = __uint_as_float(__byte_perm(q, 0x43000000u, 0x7344u));
++                        float dot = fmaf(f0, yv.x, s4); // s4 = -160 * sum(y): (128 + q) - 160 = q - 32
++                        dot = fmaf(f1, yv.y, dot);
++                        dot = fmaf(f2, yv.z, dot);
++                        dot = fmaf(f3, yv.w, dot);
++                        const int sc = (int) (int8_t) (((grp < 2) ? S0[r] : S1[r]) >> (16 * (grp & 1)));
++                        bs[r] = fmaf(__int2float_rn(sc), dot, bs[r]);
++                    }
++                }
++#pragma unroll
++                for (int r = 0; r < RP; ++r) {
++                    acc[r] = fmaf(D[r], bs[r], acc[r]);
++                }
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < RP; ++r) {
++            red[hwid * RP + r][it] = acc[r];
++        }
++        __syncthreads();
++        if (tid < rpb) {
++            float s = 0.0f;
++#pragma unroll
++            for (int i = 0; i < 16; ++i) {
++                s += red[tid][i];
++            }
++            const int row = bx * rpb + tid;
++            if (row < nrows) {
++                d[row] = s;
++            }
++        }
++    }
++}
++
++static void launch_mmvk_q6_k_f21(
++        const block_q6_K * src0_d, const float * src1_d, float * dst_d,
++        const int nb, const int nrows, const int64_t stride_row_x,
++        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
++        const uint3 sample_ratio,  const int64_t stride_sample_x,  const int64_t stride_sample_y,  const int64_t stride_sample_dst,
++        const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
++    mmvk_trace(GGML_TYPE_Q6_K, "f21", nrows, static_cast<int64_t>(nb) * QK_K);
++    constexpr int RP = 4;
++    const int64_t nbx = (static_cast<int64_t>(nrows) + 8 * RP - 1) / (8 * RP);
++    const dim3 block_nums(static_cast<unsigned int>(std::min<int64_t>(nbx, 65535)), static_cast<unsigned int>(ne2), static_cast<unsigned int>(ne3));
++    const dim3 block_dims(128, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++    ggml_cuda_kernel_launch(
++        mul_mat_vec_q6_K_fermi_f21<RP>,
++        launch_params,
++        src0_d, src1_d, dst_d,
++        nb, nrows, stride_row_x,
++        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++        sample_ratio,  stride_sample_x,  stride_sample_y,  stride_sample_dst);
++}
++
++#endif // defined(GGML_CUDA_FERMI)
++
+ static __device__ __forceinline__ float q8_0_dot4_bias(const uint32_t q, const float4 y) {
+     const uint32_t u = q ^ 0x80808080u;
+     uint32_t u_ff;
+@@ -3842,6 +4006,25 @@ bool ggml_cuda_mul_mat_vec_kepler(
+             && (src0->ne[2] == 1 || (stride_channel_x & 1) == 0)
+             && (src0->ne[3] == 1 || (stride_sample_x & 1) == 0);
+ 
++#if defined(GGML_CUDA_FERMI)
++        {
++            // f21 stages y with float4 loads, so y (and its channel/sample strides) must be 16-byte aligned.
++            const bool f21_ok = ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_KEPLER
++                && (reinterpret_cast<uintptr_t>(src1_d) & 15u) == 0u
++                && (reinterpret_cast<uintptr_t>(src0_d) & 1u) == 0u
++                && (dst->ne[2] == 1 || (stride_channel_y & 3) == 0)
++                && (dst->ne[3] == 1 || (stride_sample_y & 3) == 0);
++            // Default on Fermi; GGML_CUDA_KEPLER_MMV_Q6K=d32 selects the previous kernels.
++            if (ggml_cuda_kepler_mmv_q6k_variant() != MMVK_Q6_K_D32 && f21_ok) {
++                launch_mmvk_q6_k_f21(
++                    src0_d, src1_d, dst_d, nb, nrows, stride_row_x,
++                    channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
++                    sample_ratio,  stride_sample_x,  stride_sample_y,  stride_sample_dst,
++                    dst->ne[2], dst->ne[3], stream);
++                return true;
++            }
++        }
++#endif // defined(GGML_CUDA_FERMI)
+         switch (ggml_cuda_kepler_mmv_q6k_variant()) {
+             case MMVK_Q6_K_D32:
+             case MMVK_Q6_K_AUTO:
+-- 
+2.53.0
+

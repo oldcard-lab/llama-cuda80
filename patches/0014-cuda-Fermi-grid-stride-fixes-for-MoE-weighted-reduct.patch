@@ -1,0 +1,119 @@
+From dfdbc45a0e29ee017739d80d97bbae5e7af89b00 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Wed, 9 Dec 2026 03:39:48 +0000
+Subject: [PATCH] cuda: Fermi grid-stride fixes for MoE weighted reduction,
+ top-k MoE, SSM scan and pad
+
+moe_weighted_reduction launched one block per token in grid x and one per
+column block in grid y, so batches above 65,535 tokens or very wide
+embeddings exceeded the Fermi grid limit. It now strides over tokens and
+columns from a capped grid.
+
+Review fixes for loops added earlier in this series:
+- topk-moe: weights and ids may alias the logits, so a barrier now ends
+  each row-group iteration before the next group reads its logits.
+- ssm-scan: the CUB load/store temp storage is reused by the next
+  sequence/head block; a barrier follows the store.
+- pad: the destination index is computed in 64-bit arithmetic.
+
+Kepler and newer launch the same grids as before.
+---
+ ggml/src/ggml-cuda/moe-weighted-reduction.cu | 19 ++++++++++---------
+ ggml/src/ggml-cuda/pad.cu                    |  2 +-
+ ggml/src/ggml-cuda/ssm-scan.cu               |  2 ++
+ ggml/src/ggml-cuda/topk-moe.cu               |  2 ++
+ 4 files changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 11ec584..458851a 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -5,13 +5,11 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
+                                                   const float * __restrict__ weights,
+                                                   float * __restrict__ dst,
+                                                   const int64_t n_embd,
++                                                  const int64_t n_tokens,
+                                                   const int     n_expert_used) {
+-    const int64_t token = blockIdx.x;
+-    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+-    if (col >= n_embd) {
+-        return;
+-    }
+-
++    // grid x and y are capped (Fermi: 65535 in x), so stride over tokens and columns
++    for (int64_t token = blockIdx.x; token < n_tokens; token += gridDim.x) {
++    for (int64_t col = (int64_t) blockIdx.y * blockDim.x + threadIdx.x; col < n_embd; col += (int64_t) gridDim.y * blockDim.x) {
+     const uint64_t first_row   = (uint64_t) token * n_expert_used;
+     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+     float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+@@ -22,6 +20,8 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
+         sum += (experts[row * n_embd + col] * scale) * weights[row];
+     }
+     dst[token * n_embd + col] = sum;
++    }
++    }
+ }
+ 
+ static void launch_moe_weighted_reduction(const float * experts,
+@@ -33,9 +33,10 @@ static void launch_moe_weighted_reduction(const float * experts,
+                                           int           n_expert_used,
+                                           cudaStream_t  stream) {
+     constexpr int threads = 256;
+-    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
++    const int64_t n_col_blocks = (n_embd + threads - 1) / threads;
++    const dim3 blocks(ggml_cuda_grid_x_capped(n_tokens), (unsigned int) (n_col_blocks < 65535 ? n_col_blocks : 65535), 1);
+     moe_weighted_reduction_f32
+-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
++        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_tokens, n_expert_used);
+ }
+ 
+ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+@@ -62,4 +63,4 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                   (const float *) weights->data,
+                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+     CUDA_CHECK(cudaGetLastError());
+-}
++}
+\ No newline at end of file
+diff --git a/ggml/src/ggml-cuda/pad.cu b/ggml/src/ggml-cuda/pad.cu
+index b87b17c..6051d0a 100644
+--- a/ggml/src/ggml-cuda/pad.cu
++++ b/ggml/src/ggml-cuda/pad.cu
+@@ -22,7 +22,7 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
+             int i2 = i23 % ne2;
+             int i3 = i23 / ne2;
+ 
+-            const int64_t dst_idx = i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0;
++            const int64_t dst_idx = int64_t(i3) * ne0 * ne1 * ne2 + int64_t(i2) * ne0 * ne1 + int64_t(i1) * ne0 + i0;
+ 
+             if (!circular) {
+                 if ((i0 >= lp0 && i0 < ne0 - rp0) && (i1 >= lp1 && i1 < ne1 - rp1) && (i2 >= lp2 && i2 < ne2 - rp2) &&
+diff --git a/ggml/src/ggml-cuda/ssm-scan.cu b/ggml/src/ggml-cuda/ssm-scan.cu
+index a943eb3..558099c 100644
+--- a/ggml/src/ggml-cuda/ssm-scan.cu
++++ b/ggml/src/ggml-cuda/ssm-scan.cu
+@@ -129,6 +129,8 @@ __global__ void __launch_bounds__(splitD, 1)
+ 
+ #ifdef USE_CUB
+     BlockStore(cub_temp_storage.store_temp).Store(s_block, regs0);
++    // cub_temp_storage is reused by the next sequence/head block's loads
++    __syncthreads();
+ #else
+     const int stride_s = stride_s0;
+ #pragma unroll
+diff --git a/ggml/src/ggml-cuda/topk-moe.cu b/ggml/src/ggml-cuda/topk-moe.cu
+index f19baf7..20abc93 100644
+--- a/ggml/src/ggml-cuda/topk-moe.cu
++++ b/ggml/src/ggml-cuda/topk-moe.cu
+@@ -338,6 +338,8 @@ __global__ void topk_moe_cuda(const float *         logits_base,
+             weights[idx] = output_weights[i] * scale_val;
+         }
+     }
++    // weights/ids may alias logits: finish this row group's writes before the next one reads
++    __syncthreads();
+     }
+ }
+ 
+-- 
+2.53.0
+
