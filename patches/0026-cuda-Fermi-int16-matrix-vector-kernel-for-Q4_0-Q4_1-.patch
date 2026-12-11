@@ -1,0 +1,272 @@
+From 0223221e00852239d3124658c66bd5e4ffdc8bcc Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 17:48:46 +0000
+Subject: [PATCH] cuda: Fermi int16 matrix-vector kernel for Q4_0, Q4_1, Q5_0,
+ Q5_1, IQ4_NL, IQ4_XS
+
+One kernel template for the 32-weight block types, in the Q8_0 vm16 layout:
+4 rows per warp, lane 4b + k takes qs bytes 4k..4k+3 of block b, that is
+weights 4k..4k+3 and 16+4k..16+4k+3, and multiplies them as unsigned bytes with
+VMAD (u8 x s16) against the int16 activations. Q5 types OR the qh bits in as
+bit 4 (spread4(x) = ((x & 0xF) * 0x00204081) & 0x01010101 places four bits at
+bit 0 of four bytes without carries); IQ4 types look the nibbles up in the
+codebook (+128) with two byte permutes and a per-byte select. The offset (8, 16
+or 128) is removed by starting the integer accumulator at -offset * sum(y);
+Q4_1 and Q5_1 add m times the exact float sum of the block's activations once
+per block. IQ4_XS runs as eight 32-weight sub-blocks per super-block with its
+6-bit sub-block scales.
+
+Before this, Q4_0, Q4_1, Q5_1, IQ4_NL and IQ4_XS took the generic MMVQ path on
+Fermi, whose int8 activations made decode perplexity drift from batched
+perplexity on Qwen3-0.6B by 1.1-2.2% (Q4_0, Q4_1, IQ4_NL, IQ4_XS) and 0.16%
+(Q5_1); with int16 activations the two agree within 0.07% for all six types. llama-bench tg128 on a GTX 550 Ti, Qwen3-0.6B requantized from
+Q8_0 (tokens/s, before -> after): Q4_0 24.6 -> 34.4, Q4_1 24.0 -> 30.2, Q5_0
+19.8 -> 28.2, Q5_1 21.1 -> 29.7, IQ4_NL 21.1 -> 27.5, IQ4_XS 15.1 -> 28.8.
+Models whose odd-width tensors fall back to Q5_0 also gain: Qwen2.5-0.5B
+Q4_K_M 24.5 -> 33.1, gemma-3-270m Q4_K_M 47.2 -> 53.6. test-backend-ops
+MUL_MAT and MUL_MAT_ID pass.
+
+Fermi default for one contiguous vector with rows in multiples of 4 and a
+weight base aligned for the loads used (4 bytes for Q4_1, Q5_1 and IQ4_XS,
+2 bytes otherwise); other cases take the previous paths. An explicit Q5_0
+selector (GGML_CUDA_KEPLER_MMV_Q5=ws or remap, GGML_CUDA_KEPLER_MMV_Q5_NOSHFL)
+keeps the kernel it names, and GGML_CUDA_FERMI_VM16_Q32=0 turns the kernel off.
+Kepler builds are unchanged.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 206 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 205 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index c5a568c..1eda8b7 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -3115,6 +3115,180 @@ static void launch_mmvk_q8_0_vm16(
+     ggml_cuda_kernel_launch(mul_mat_vec_q8_0_fermi_vm16, launch_params, src0_d, src1_q, dst_d, nb, nrows, stride_row_x);
+ }
+ 
++// Q4_0 / Q4_1 / Q5_0 / Q5_1 / IQ4_NL / IQ4_XS x int16 y matrix-vector kernel for Fermi, "vm16" (2026-12-11).
++// The Q8_0 vm16 layout (4 rows per warp, 4 warps per block, lane = 4 * b + k: 32-weight block ib + b, 8 blocks per
++// warp iteration; for IQ4_XS the 8 blocks are the 8 sub-blocks of one super-block). Lane k takes qs bytes
++// 4k..4k+3: weights 4k..4k+3 (low nibbles) and 16 + 4k..16 + 4k + 3 (high nibbles). Weights are fed to VMAD as
++// unsigned bytes against int16 y:
++// - Q5 types OR the matching qh bits in as bit 4: fvm_spread4(x) = ((x & 0xF) * 0x00204081) & 0x01010101 moves bits
++//   0..3 of x to bit 0 of bytes 0..3 (the four shifted copies never overlap, so the multiply has no carries);
++// - IQ4 types look the nibbles up in the codebook + 128 with two byte permutes (codebook entries 0..7 and 8..15)
++//   and a per-byte select on bit 3.
++// The offset (8, 16 or 128) is removed by starting the integer accumulator at -offset * sum(int16 y) of the lane's 8
++// values, shared by the four rows. The _1 types add m * (FP32 sum of the block's original activations) once per
++// block, from lane k == 0 (a select, no branch). |a| <= 8 * 255 * 32767 < 2^31; converted with I2F.
++// Fermi default for one contiguous vector with nrows % 4 == 0 and a suitably aligned weight base;
++// GGML_CUDA_FERMI_VM16_Q32=0 keeps the previous paths, and an explicit Q5_0 selector keeps the kernel it names.
++
++static __device__ __forceinline__ uint32_t fvm_spread4(const uint32_t x) {
++    return ((x & 0xFu) * 0x00204081u) & 0x01010101u;
++}
++
++// kvalues_iq4nl + 128, as bytes: entries 0..3, 4..7, 8..11, 12..15.
++static constexpr uint32_t FVM_IQ4_T0 = 0x3F2D1801u, FVM_IQ4_T1 = 0x766A5D4Fu, FVM_IQ4_T2 = 0xA6998D81u, FVM_IQ4_T3 = 0xF1D9C5B5u;
++
++// n: four nibbles, one per byte (0..15). Returns the four codebook bytes (kvalues_iq4nl + 128).
++static __device__ __forceinline__ uint32_t fvm_iq4_lookup(const uint32_t n) {
++    const uint32_t x = n & 0x07070707u;
++    const uint32_t s = x | (x >> 4);
++    const uint32_t sel = (s & 0xFFu) | ((s >> 8) & 0xFF00u);
++    const uint32_t a = __byte_perm(FVM_IQ4_T0, FVM_IQ4_T1, sel);
++    const uint32_t b = __byte_perm(FVM_IQ4_T2, FVM_IQ4_T3, sel);
++    const uint32_t m = ((n >> 3) & 0x01010101u) * 0xFFu;
++    return (a & ~m) | (b & m);
++}
++
++template <ggml_type TYPE> struct fvm32_traits;
++// qs: offset of qs in the block; qh: offset of qh (or -1); m: offset of the half min (or -1); off: weight offset.
++template <> struct fvm32_traits<GGML_TYPE_Q4_0>   { using block = block_q4_0;   static constexpr int qs = offsetof(block_q4_0, qs);   static constexpr int qh = -1; static constexpr int m = -1; static constexpr uint32_t off4 = 0x08080808u; };
++template <> struct fvm32_traits<GGML_TYPE_Q4_1>   { using block = block_q4_1;   static constexpr int qs = offsetof(block_q4_1, qs);   static constexpr int qh = -1; static constexpr int m = 2;  static constexpr uint32_t off4 = 0u; };
++template <> struct fvm32_traits<GGML_TYPE_Q5_0>   { using block = block_q5_0;   static constexpr int qs = offsetof(block_q5_0, qs);   static constexpr int qh = offsetof(block_q5_0, qh); static constexpr int m = -1; static constexpr uint32_t off4 = 0x10101010u; };
++template <> struct fvm32_traits<GGML_TYPE_Q5_1>   { using block = block_q5_1;   static constexpr int qs = offsetof(block_q5_1, qs);   static constexpr int qh = offsetof(block_q5_1, qh); static constexpr int m = 2;  static constexpr uint32_t off4 = 0u; };
++template <> struct fvm32_traits<GGML_TYPE_IQ4_NL> { using block = block_iq4_nl; static constexpr int qs = offsetof(block_iq4_nl, qs); static constexpr int qh = -1; static constexpr int m = -1; static constexpr uint32_t off4 = 0x80808080u; };
++template <> struct fvm32_traits<GGML_TYPE_IQ4_XS> { using block = block_iq4_xs; static constexpr int qs = offsetof(block_iq4_xs, qs); static constexpr int qh = -1; static constexpr int m = -1; static constexpr uint32_t off4 = 0x80808080u; };
++
++template <ggml_type TYPE>
++__launch_bounds__(128, 5)
++static __global__ void mul_mat_vec_q32_fermi_vm16(
++        const void * __restrict__ vx,
++        const block_q16_fermi_vm * __restrict__ vy,
++        float * __restrict__ dst,
++        const int nb,   // 32-weight blocks per row (IQ4_XS: 8 per super-block)
++        const int nrows,
++        const int64_t stride_row_x) { // in blocks of the type (IQ4_XS: super-blocks)
++    using tr = fvm32_traits<TYPE>;
++    using block_t = typename tr::block;
++    constexpr bool XS = TYPE == GGML_TYPE_IQ4_XS;
++    constexpr bool NL = TYPE == GGML_TYPE_IQ4_NL || XS;
++    constexpr int ROWS_PER_WARP = 4;
++    constexpr int WARPS         = 4;
++    constexpr int BLOCKS_PER_IT = 8;
++    constexpr bool A4 = sizeof(block_t) % 4 == 0; // Q4_1 (20 B), Q5_1 (24 B) and IQ4_XS (136 B) stay 4-byte aligned
++
++    const int first_row = blockIdx.x * (WARPS * ROWS_PER_WARP) + threadIdx.y * ROWS_PER_WARP;
++    if (first_row >= nrows) {
++        return; // warp-uniform
++    }
++    const int lane = threadIdx.x;
++    const int b    = lane >> 2;
++    const int k    = lane & 3;
++
++    // x_ptr: this lane's block (IQ4_XS: the super-block; the lane's sub-block b is addressed inside it).
++    const uint8_t * x_ptr   = reinterpret_cast<const uint8_t *>(static_cast<const block_t *>(vx) + static_cast<int64_t>(first_row) * stride_row_x + (XS ? 0 : b));
++    const int64_t row_bytes = stride_row_x * static_cast<int64_t>(sizeof(block_t));
++    const int qs_off = XS ? tr::qs + 16 * b + 4 * k : tr::qs + 4 * k;
++
++    float acc[ROWS_PER_WARP] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++#pragma unroll 1
++    for (int ib = 0; ib < nb; ib += BLOCKS_PER_IT) {
++        const bool valid = XS || ib + b < nb; // IQ4_XS: nb is a multiple of 8
++        const block_q16_fermi_vm * yb = vy + ib + b;
++        const int2 z  = make_int2(0, 0);
++        const int2 y0 = valid ? *reinterpret_cast<const int2 *>(&yb->qs[4 * k])      : z;
++        const int2 y1 = valid ? *reinterpret_cast<const int2 *>(&yb->qs[16 + 4 * k]) : z;
++        const float dy = valid ? yb->d : 0.0f;
++        const float sy = (valid && k == 0) ? yb->s : 0.0f; // _1 types: the min term, once per block
++        int start = 0;
++        if constexpr (tr::off4 != 0u) {
++            start = -fvm_dot4(tr::off4, y1, fvm_dot4(tr::off4, y0, 0));
++        }
++
++#pragma unroll
++        for (int r = 0; r < ROWS_PER_WARP; ++r) {
++            const uint8_t * xb = x_ptr + r * row_bytes;
++            // Conditional loads written as selects (as in Q8_0 vm16): every lane reaches the emulated-shuffle
++            // reduction below; tests cover tail iterations with nb % 8 != 0.
++            const uint32_t qs = !valid ? 0u : A4 ? *reinterpret_cast<const uint32_t *>(xb + qs_off) : fvm_ld32_a2(xb + qs_off);
++            uint32_t lo = qs & 0x0F0F0F0Fu;
++            uint32_t hi = (qs >> 4) & 0x0F0F0F0Fu;
++            if constexpr (tr::qh >= 0) {
++                const uint32_t qh = !valid ? 0u : A4 ? *reinterpret_cast<const uint32_t *>(xb + tr::qh) : fvm_ld32_a2(xb + tr::qh);
++                lo |= fvm_spread4(qh >> (4 * k)) << 4;
++                hi |= fvm_spread4(qh >> (16 + 4 * k)) << 4;
++            }
++            if constexpr (NL) {
++                lo = fvm_iq4_lookup(lo);
++                hi = fvm_iq4_lookup(hi);
++            }
++            float dw;
++            if constexpr (XS) {
++                // 6-bit sub-block scale: low 4 bits from scales_l[b / 2], high 2 bits from scales_h.
++                const float    d  = fvm_half(xb);
++                const uint32_t sh = *reinterpret_cast<const uint16_t *>(xb + offsetof(block_iq4_xs, scales_h));
++                const uint32_t sl = xb[offsetof(block_iq4_xs, scales_l) + (b >> 1)];
++                const int ls = static_cast<int>(((sl >> (4 * (b & 1))) & 0xFu) | (((sh >> (2 * b)) & 3u) << 4));
++                dw = d * static_cast<float>(ls - 32);
++            } else {
++                dw = valid ? fvm_half(xb) : 0.0f;
++            }
++            int a = fvm_dot4(lo, y0, start);
++            a     = fvm_dot4(hi, y1, a);
++            // Clamped scale product, as in Q8_0 vm16 (a zero partial stays zero if dw * dy overflows).
++            const float s = fmaxf(fminf(dw * dy, 3.402823466e38f), -3.402823466e38f);
++            acc[r] = fmaf(s, __int2float_rn(a), acc[r]);
++            if constexpr (tr::m >= 0) {
++                const float mw = valid ? fvm_half(xb + tr::m) : 0.0f;
++                acc[r] = fmaf(mw, sy, acc[r]);
++            }
++        }
++        x_ptr += XS ? sizeof(block_t) : BLOCKS_PER_IT * sizeof(block_t);
++    }
++
++    const float sum = warp_reduce_sum_4rows_packed(acc[0], acc[1], acc[2], acc[3], lane);
++    if (lane < ROWS_PER_WARP && first_row + lane < nrows) {
++        dst[first_row + lane] = sum;
++    }
++}
++
++static bool ggml_cuda_fermi_vm16_q32_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("GGML_CUDA_FERMI_VM16_Q32");
++        return env == nullptr || std::strcmp(env, "0") != 0;
++    }();
++    return enabled;
++}
++
++// Layouts the kernel reads with direct 32-bit loads (block size a multiple of 4 bytes).
++static bool fvm32_a4(const ggml_type t) {
++    return t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_IQ4_XS;
++}
++
++static bool fvm32_type(const ggml_type t) {
++    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
++           t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_IQ4_XS;
++}
++
++static void launch_mmvk_q32_vm16(
++        const ggml_type type, const void * src0_d, const block_q16_fermi_vm * src1_q, float * dst_d,
++        const int nb32, const int nrows, const int64_t stride_row_x, cudaStream_t stream) {
++    mmvk_trace(type, "vm16", nrows, static_cast<int64_t>(nb32) * 32);
++    constexpr int rows_per_block = 16;
++    const unsigned int nblocks_x = static_cast<unsigned int>((static_cast<int64_t>(nrows) + rows_per_block - 1) / rows_per_block);
++    const ggml_cuda_kernel_launch_params launch_params(dim3(nblocks_x, 1, 1), dim3(WARP_SIZE, 4, 1), 0, stream);
++#define FVM32_LAUNCH(T_) ggml_cuda_kernel_launch(mul_mat_vec_q32_fermi_vm16<T_>, launch_params, src0_d, src1_q, dst_d, nb32, nrows, stride_row_x)
++    switch (type) {
++        case GGML_TYPE_Q4_0:   FVM32_LAUNCH(GGML_TYPE_Q4_0);   break;
++        case GGML_TYPE_Q4_1:   FVM32_LAUNCH(GGML_TYPE_Q4_1);   break;
++        case GGML_TYPE_Q5_0:   FVM32_LAUNCH(GGML_TYPE_Q5_0);   break;
++        case GGML_TYPE_Q5_1:   FVM32_LAUNCH(GGML_TYPE_Q5_1);   break;
++        case GGML_TYPE_IQ4_NL: FVM32_LAUNCH(GGML_TYPE_IQ4_NL); break;
++        case GGML_TYPE_IQ4_XS: FVM32_LAUNCH(GGML_TYPE_IQ4_XS); break;
++        default: GGML_ABORT("launch_mmvk_q32_vm16: bad type");
++    }
++#undef FVM32_LAUNCH
++}
++
+ // int16 copy of one contiguous y vector (as in the Q4_K vm16 dispatch).
+ static void fvm_quantize_y16(ggml_cuda_pool_alloc<char> & buf, const float * src1_d, const int64_t ne10, cudaStream_t stream) {
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+@@ -4215,7 +4389,11 @@ static bool ggml_cuda_mmvk_shape_supported(const ggml_tensor * src0, const ggml_
+         return false;
+     }
+     if (src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q8_0 &&
+-            src0->type != GGML_TYPE_Q5_0 && !(src0->type == GGML_TYPE_IQ3_XXS && ggml_cuda_kepler_mmv_iq3_enabled())) {
++            src0->type != GGML_TYPE_Q5_0 && !(src0->type == GGML_TYPE_IQ3_XXS && ggml_cuda_kepler_mmv_iq3_enabled())
++#if defined(GGML_CUDA_FERMI)
++            && !(fvm32_type(src0->type) && ggml_cuda_fermi_vm16_q32_enabled())
++#endif
++            ) {
+         return false;
+     }
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+@@ -4762,6 +4940,32 @@ bool ggml_cuda_mul_mat_vec_kepler(
+         return true;
+     }
+ 
++#if defined(GGML_CUDA_FERMI)
++    // An explicit Q5_0 selector (GGML_CUDA_KEPLER_MMV_Q5 other than auto, or ..._Q5_NOSHFL) keeps the kernel it names.
++    const char * q5_sel = ggml_cuda_kepler_mmv_q5_variant();
++    const bool q5_explicit = src0->type == GGML_TYPE_Q5_0 &&
++        ((q5_sel != nullptr && q5_sel[0] != '\0' && std::strcmp(q5_sel, "auto") != 0) || ggml_cuda_kepler_mmv_q5_noshfl());
++    if (fvm32_type(src0->type) && ggml_cuda_fermi_vm16_q32_enabled() && !q5_explicit) {
++        // Direct 32-bit loads for the 4-byte-aligned layouts (Q4_1, Q5_1, IQ4_XS) and 16-bit pairs otherwise: the
++        // weights' base must be aligned to match, which a byte-offset view need not be.
++        const uintptr_t a_mask = fvm32_a4(src0->type) ? 3u : 1u;
++        if ((nrows & 3) == 0 && (reinterpret_cast<uintptr_t>(src0->data) & a_mask) == 0 &&
++                GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / 256 <= 65535 &&
++                src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
++            // One contiguous vector, rows in multiples of 4 (the int16 copy has its own layout).
++            ggml_cuda_pool_alloc<char> src1_q16(ctx.pool(), GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q16_fermi_vm) / QK8_1);
++            fvm_quantize_y16(src1_q16, src1_d, src1->ne[0], stream);
++            const int nb32 = src0->type == GGML_TYPE_IQ4_XS ? nb * (QK_K / 32) : nb;
++            launch_mmvk_q32_vm16(src0->type, src0->data, reinterpret_cast<const block_q16_fermi_vm *>(src1_q16.get()), dst_d,
++                                 nb32, nrows, stride_row_x, stream);
++            return true;
++        }
++        if (src0->type != GGML_TYPE_Q5_0) {
++            mmvk_trace_stock(src0->type, "vm16-shape", src0->ne[1], src0->ne[0]);
++            return false; // the generic path, as without vm16
++        }
++    }
++#endif // defined(GGML_CUDA_FERMI)
+     if (src0->type == GGML_TYPE_Q5_0) {
+         const block_q5_0 * src0_d = static_cast<const block_q5_0 *>(src0->data);
+         const bool q5_even_pairs_ok = (nb > 0)
+-- 
+2.53.0
+

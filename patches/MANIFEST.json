@@ -98,7 +98,15 @@
     {
       "file": "0024-cuda-Fermi-Q8_0-matrix-vector-kernel-with-int16-acti.patch",
       "sha256": "3da0c9f71125adcac12e2a294b153b1d61e6c4a57b5cdd6bb4cecb8accdae50a"
+    },
+    {
+      "file": "0025-cuda-Fermi-Q5_K-matrix-vector-kernel-with-int16-acti.patch",
+      "sha256": "fe1e2106f1eb92d5a5a6f05608a95ac41e05bc0a2bbef178e337ecf3c2a016a8"
+    },
+    {
+      "file": "0026-cuda-Fermi-int16-matrix-vector-kernel-for-Q4_0-Q4_1-.patch",
+      "sha256": "98a4914131b060ad63107f61cdf62759e423f5106bc2446ffc2b386bdceee355"
     }
   ],
-  "tree": "b2219409d890e00e8fe7b063031b381780fde542"
+  "tree": "d008e82f2e868e6df1ff763262414ff0bc776d04"
 }
