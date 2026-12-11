@@ -7,11 +7,12 @@ This patch series builds the llama.cpp CUDA backend for NVIDIA GPUs with compute
 | Graphics card | Operating system | Result |
 |---|---|---|
 | GeForce GTX 550 Ti (GF116, 1 GB) | Ubuntu 26.04, NVIDIA 390.157 | All 128 backend operations ran; every case passed except 14 known f16 rope precision cases (see Limits) and 4 too big for 1 GB. Qwen3-0.6B Q4_K_M perplexity was 17.2658 over 16 chunks; greedy output was coherent. |
+| GeForce GTX 550 Ti (GF116, 1 GB) | Windows 11 Pro (build 26300), NVIDIA 391.35 | Same backend-operation result as Linux (14776 of 14793 cases; the same rope and too-big cases). LFM2.5-350M Q4_K_M perplexity matches Linux exactly (246.9710); generation 66.3 tokens/s (Linux 69.2). |
 
 ## Requirements
 
 - NVIDIA Fermi GPU, compute capability 2.0 or 2.1.
-- Linux x86-64 and an NVIDIA 390 driver. NVIDIA 390 supports CUDA through 9.1. This project uses the CUDA 8.0 toolkit, the last toolkit that targets Fermi.
+- Linux x86-64 and an NVIDIA 390 driver, or Windows x64 with NVIDIA 391.35 (see Windows below). NVIDIA 390 supports CUDA through 9.1. This project uses the CUDA 8.0 toolkit, the last toolkit that targets Fermi.
 - clang 22, lld 22, CMake, Ninja, Git, Perl, Python 3, and standard shell tools.
 - CUDA 10.2 headers `cuda_fp16.h` and `cuda_fp16.hpp`. The overlay uses only these two headers from CUDA 10.2; runtime, cuBLAS, ptxas, libdevice, and other toolkit files come from CUDA 8.0. To install CUDA 10.2, see [llama-cuda102](https://github.com/oldcard-lab/llama-cuda102) and its [toolkit install script](https://github.com/oldcard-lab/llama-cuda102/blob/main/scripts/install-cuda-10.2.sh).
 
@@ -42,6 +43,25 @@ scripts/test.sh work ./models/small.gguf ./fixtures/test.txt
 ```
 
 The script runs selected CUDA backend operations, greedy generation, and perplexity with a 256-token context. Model and fixture are supplied by the user.
+
+## Windows
+
+Tested on Windows 11 Pro with Windows PowerShell 5.1, LLVM clang 22, Visual Studio 2022 Build Tools (the MSVC STL, CRT and OpenMP library), CMake, Ninja and Git.
+
+1. Driver: NVIDIA 391.35 is the last Windows driver for Fermi GeForce cards. NVIDIA lists it for Windows 10; it also loaded on Windows 11 after a reboot.
+2. CUDA 8.0 toolkit: run NVIDIA's `cuda_8.0.61_win10.exe` in an elevated shell with only the toolkit subpackages, `-s compiler_8.0 command_line_tools_8.0 cudart_8.0 cublas_8.0 cublas_dev_8.0 curand_8.0 curand_dev_8.0`, and link it to a path without spaces: `New-Item -ItemType Junction -Path C:\cuda-8.0 -Target 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v8.0'`. Check that the installer is signed by NVIDIA Corporation (`Get-AuthenticodeSignature`).
+3. CUDA 10.2 for the two fp16 headers: see llama-cuda102's [Windows toolkit install script](https://github.com/oldcard-lab/llama-cuda102/blob/main/scripts/install-cuda-10.2.ps1) (default `C:\cuda-10.2`).
+4. Overlay, build and test:
+
+```powershell
+scripts\make-toolkit.ps1 C:\cuda-8.0 C:\cuda-10.2 C:\cuda-8.0-clang
+scripts\build.ps1 .\work C:\cuda-8.0-clang
+scripts\test.ps1 -WorkDir .\work -Model .\models\small.gguf -Text .\fixtures\test.txt -CudaDir C:\cuda-8.0-clang
+```
+
+`make-toolkit.ps1` builds the overlay from junctions and hard links (no copy of the toolkit). It compiles `fatbinary-cuda8-wrapper.c` as the overlay's `fatbinary.exe`. Two Windows-specific details are needed for correct results:
+- The overlay's copy of `host_defines.h` defines `__launch_bounds__` with clang's attribute. Under `_MSC_VER`, CUDA 8.0 spells it as a `__declspec` that clang ignores, which drops every kernel's register cap; 1024-thread kernels then fail to launch.
+- `build.ps1` links with `/OPT:NOICF`. With the CUDA 8.0 runtime, clang launches kernels by the address of their host stub, and lld-link's default identical-code folding merges the stubs of template instantiations with the same parameter list, so a launch can run the wrong kernel.
 
 ## Results
 
