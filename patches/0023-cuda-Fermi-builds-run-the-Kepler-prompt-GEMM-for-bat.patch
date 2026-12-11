@@ -1,0 +1,96 @@
+From 0e83aa063c06d7ec3547ddff1bac6ef74445f1e8 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 02:09:23 +0000
+Subject: [PATCH] cuda: Fermi builds run the Kepler prompt GEMM for batches up
+ to 64 columns
+
+The mmgk kernels (dequantize in registers, float FMA) were gated to cc 3.x. On
+a GTX 550 Ti (cc 2.1) test-backend-ops MUL_MAT passes 2349/2349 with them
+enabled (427 distinct shapes took mmgk), and for small prompt batches they
+replace dequantize + cuBLAS SGEMM: at -ub 32, llama-bench pp128 for
+Qwen3-1.7B Q3_K_S goes from 18.9 to 36.8 tokens/s and for Qwen3-0.6B Q4_K_M
+from 62.7 to 111.9, with the same batched perplexity (two chunks of 256
+tokens, equal to four decimals). In pp512 runs they still beat cuBLAS at
+-ub 64 (Qwen3-1.7B 42.7 vs 36.2) and lose at -ub 128 (44.2 vs 72.1), so Fermi
+builds default GGML_CUDA_KEPLER_PP_MAX_N to 64 (32 elsewhere).
+
+These launchers do not stride over rows, so on Fermi (65535 blocks in grid x)
+matrices with more than 524280 rows keep the cuBLAS path.
+
+GGML_CUDA_FERMI_PP=cublas restores the previous path.
+---
+ ggml/src/ggml-cuda/mmgk.cu | 32 +++++++++++++++++++++++++++-----
+ 1 file changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmgk.cu b/ggml/src/ggml-cuda/mmgk.cu
+index 9def07f..99812bf 100644
+--- a/ggml/src/ggml-cuda/mmgk.cu
++++ b/ggml/src/ggml-cuda/mmgk.cu
+@@ -39,6 +39,21 @@ static_assert(offsetof(block_q5_0, d) == 0, "unexpected block_q5_0 d offset");
+ static_assert(offsetof(block_q5_0, qh) == 2, "unexpected block_q5_0 qh offset");
+ static_assert(offsetof(block_q5_0, qs) == 6, "unexpected block_q5_0 qs offset");
+ 
++// Fermi (cc 2.x) builds run these kernels too (2026-12-11, measured on a GTX 550 Ti): for 32-column batches they
++// replace dequantize + cuBLAS SGEMM and double prompt speed (Qwen3-1.7B Q3_K_S 18.9 -> 36.8 tokens/s at -ub 32).
++// GGML_CUDA_FERMI_PP=cublas restores the previous path.
++static int mmgk_min_cc() {
++#if defined(GGML_CUDA_FERMI)
++    static const int min_cc = []() {
++        const char * env = std::getenv("GGML_CUDA_FERMI_PP");
++        return env != nullptr && std::strcmp(env, "cublas") == 0 ? GGML_CUDA_CC_KEPLER : 200;
++    }();
++    return min_cc;
++#else
++    return GGML_CUDA_CC_KEPLER;
++#endif // defined(GGML_CUDA_FERMI)
++}
++
+ const char * ggml_cuda_kepler_pp_mode() {
+     static const char * mode = []() {
+         const char * env = std::getenv("GGML_CUDA_KEPLER_PP");
+@@ -397,14 +412,19 @@ static bool ggml_cuda_mmgk_shape_supported(const ggml_tensor * src0, const ggml_
+ 
+ static int64_t mmgk_pp_max_n() {
+     static const int64_t max_n = []() {
++#if defined(GGML_CUDA_FERMI)
++        constexpr int64_t default_max_n = 64;
++#else
++        constexpr int64_t default_max_n = 32;
++#endif // defined(GGML_CUDA_FERMI)
+         const char * env = std::getenv("GGML_CUDA_KEPLER_PP_MAX_N");
+-        if (env == nullptr || env[0] == '\0') return int64_t(32);
++        if (env == nullptr || env[0] == '\0') return default_max_n;
+         char * end = nullptr;
+         errno = 0;
+         const long long value = std::strtoll(env, &end, 10);
+         if (errno == ERANGE || end == env || *end != '\0' || value < 0) {
+-            GGML_LOG_WARN("%s: invalid GGML_CUDA_KEPLER_PP_MAX_N=\"%s\", using 32\n", __func__, env);
+-            return int64_t(32);
++            GGML_LOG_WARN("%s: invalid GGML_CUDA_KEPLER_PP_MAX_N=\"%s\", using %lld\n", __func__, env, static_cast<long long>(default_max_n));
++            return default_max_n;
+         }
+         return static_cast<int64_t>(value);
+     }();
+@@ -438,7 +458,9 @@ bool ggml_cuda_should_use_mmgk(const ggml_tensor * src0, const ggml_tensor * src
+     GGML_UNUSED_VARS(src0, src1, dst, cc);
+     return false;
+ #else
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_KEPLER || cc >= 500 || !ggml_cuda_mmgk_shape_supported(src0, src1, dst)) return false;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < mmgk_min_cc() || cc >= 500 || !ggml_cuda_mmgk_shape_supported(src0, src1, dst)) return false;
++    // Fermi grids stop at 65535 blocks in x and these launchers do not stride over rows (8 rows per block at least).
++    if (cc < GGML_CUDA_CC_KEPLER && src0->ne[1] > 65535LL * 8) return false;
+     const char * mode = ggml_cuda_kepler_pp_mode();
+     if (std::strcmp(mode, "cublas") == 0 || std::strcmp(mode, "chunk") == 0 || std::strcmp(mode, "pad") == 0 || std::strcmp(mode, "off") == 0) return false;
+     const int64_t n = src1->ne[1];
+@@ -452,7 +474,7 @@ bool ggml_cuda_mul_mat_kepler(ggml_backend_cuda_context & ctx, const ggml_tensor
+     return false;
+ #else
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_KEPLER || cc >= 500 || !ggml_cuda_should_use_mmgk(src0, src1, dst, cc)) return false;
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < mmgk_min_cc() || cc >= 500 || !ggml_cuda_should_use_mmgk(src0, src1, dst, cc)) return false;
+     const int M = static_cast<int>(src0->ne[1]);
+     const int K = static_cast<int>(src0->ne[0]);
+     const int N = static_cast<int>(src1->ne[1]);
+-- 
+2.53.0
+

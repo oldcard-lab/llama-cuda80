@@ -1,0 +1,221 @@
+From 2643b21dfb3fe99ac59c138370fbf36ce65b1e5c Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 02:09:23 +0000
+Subject: [PATCH] cuda: Fermi Q8_0 matrix-vector kernel with int16 activations
+ (vm16)
+
+Same approach as the Q4_K vm16 kernel: y is quantized once per matvec to int16
+per 32 values, weight bytes are fed as q ^ 0x80 and multiplied with VMAD
+(u8 x s16), and the +128 offset is removed by starting each integer
+accumulator at -128 * sum(y), shared by the four rows. Each lane's 8-term
+integer partial is exact, then rounded to float, scaled and summed; no
+emulated shuffle runs in the block loop.
+
+With __launch_bounds__(128, 5) (50 registers) llama-bench tg128 on a GTX 550
+Ti is 9-10% faster than ws2: Qwen3-0.6B Q8_0 22.8 -> 24.7 tokens/s,
+LFM2.5-350M Q8_0 40.9 -> 45.1. Decode and batched perplexity (two chunks of
+256 tokens) agree within 0.08%. The weight and activation scales are
+multiplied ahead of the integer partial and clamped to +-FLT_MAX, so a zero
+partial stays zero even if their product overflows.
+
+Fermi default for one contiguous vector with rows in multiples of 4;
+GGML_CUDA_KEPLER_MMV_Q8=ws2 selects the previous kernel. The int16 quantizer
+(shared with Q4_K vm16) now saturates and treats a scale that rounds to zero
+as zero, so subnormal activations cannot wrap; both vm16 dispatches keep the
+previous kernels for vectors whose quantizer grid would exceed 65535 blocks.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 142 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 139 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 85edf3e..ba42e41 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -92,6 +92,7 @@ enum mmvk_q8_0_variant {
+     MMVK_Q8_0_AUTO = 0,
+     MMVK_Q8_0_WS,
+     MMVK_Q8_0_WS2,
++    MMVK_Q8_0_VM16, // Fermi only (GGML_CUDA_FERMI builds)
+ };
+ 
+ static const char * ggml_cuda_kepler_mmv_iq3_variant() {
+@@ -152,7 +153,14 @@ static mmvk_q8_0_variant ggml_cuda_kepler_mmv_q8_variant() {
+         if (std::strcmp(env, "ws2") == 0) {
+             return MMVK_Q8_0_WS2;
+         }
++#if defined(GGML_CUDA_FERMI)
++        if (std::strcmp(env, "vm16") == 0) {
++            return MMVK_Q8_0_VM16;
++        }
++        GGML_LOG_WARN("%s: unknown GGML_CUDA_KEPLER_MMV_Q8=\"%s\", using auto (valid: auto ws ws2 vm16)\n", __func__, env);
++#else
+         GGML_LOG_WARN("%s: unknown GGML_CUDA_KEPLER_MMV_Q8=\"%s\", using auto (valid: auto ws ws2)\n", __func__, env);
++#endif // defined(GGML_CUDA_FERMI)
+         return MMVK_Q8_0_AUTO;
+     }();
+     return variant;
+@@ -2733,7 +2741,9 @@ static __global__ void quantize_q16_fermi_vm(const float * __restrict__ x, block
+     const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+     const float sum  = warp_reduce_sum<QK8_1>(xi);
+     const float d    = amax / 32767.0f;
+-    const int   q    = amax == 0.0f ? 0 : static_cast<int>(roundf(xi / d));
++    // Saturate, and take a scale that rounded to zero as zero: a subnormal amax can make xi / d reach 32768 (int16
++    // wrap) or divide by a flushed zero. Identical to plain rounding for normal inputs.
++    const int   q    = d == 0.0f ? 0 : static_cast<int>(fminf(fmaxf(roundf(xi / d), -32767.0f), 32767.0f));
+     const int64_t ib = i0 / QK8_1;
+     y[ib].qs[i0 % QK8_1] = static_cast<int16_t>(q);
+     if (i0 % QK8_1 == 0) {
+@@ -2868,6 +2878,119 @@ static void launch_mmvk_q4_k_vm16(
+ 
+ #endif // defined(GGML_CUDA_FERMI)
+ 
++#if defined(GGML_CUDA_FERMI)
++// Q8_0 vm16 on Fermi (2026-12-11). Same idea as the Q4_K vm16 kernel above: y is quantized once per matvec to
++// int16 per 32 values (block_q16_fermi_vm), weight bytes are fed as q ^ 0x80 = q + 128 and multiplied against int16
++// y with VMAD (u8 x s16, exact on sm_21), and no emulated shuffle runs inside the block loop. The +128 offset is
++// removed by starting each integer accumulator at -128 * sum(int16 y), computed once per block and lane and
++// shared by the four rows, so each lane's 8-term integer partial is exact; it is then rounded to float, scaled and
++// summed. Fermi default for one contiguous vector with nrows % 4 == 0; GGML_CUDA_KEPLER_MMV_Q8=ws2 selects the
++// previous kernel.
++
++// 4 bytes from a 2-byte aligned address (Q8_0 blocks are only 2-byte aligned).
++static __device__ __forceinline__ uint32_t fvm_ld32_a2(const uint8_t * p) {
++    const uint16_t * p16 = reinterpret_cast<const uint16_t *>(p);
++    return static_cast<uint32_t>(p16[0]) | (static_cast<uint32_t>(p16[1]) << 16);
++}
++
++// a + sum_k w.byte[k] * y16[k] for 4 bytes of w against 4 int16 values packed in an int2.
++static __device__ __forceinline__ int fvm_dot4(const uint32_t w, const int2 y, int a) {
++    asm("vmad.s32.u32.s32 %0, %1.b0, %2.h0, %0;" : "+r"(a) : "r"(w), "r"(y.x));
++    asm("vmad.s32.u32.s32 %0, %1.b1, %2.h1, %0;" : "+r"(a) : "r"(w), "r"(y.x));
++    asm("vmad.s32.u32.s32 %0, %1.b2, %2.h0, %0;" : "+r"(a) : "r"(w), "r"(y.y));
++    asm("vmad.s32.u32.s32 %0, %1.b3, %2.h1, %0;" : "+r"(a) : "r"(w), "r"(y.y));
++    return a;
++}
++
++static __device__ __forceinline__ float fvm_half(const uint8_t * p) {
++    return __half2float(*reinterpret_cast<const half *>(p));
++}
++
++// ---- Q8_0 ----
++// 4 rows per warp, 4 warps per block. Lane = 4 * b + k: block ib + b (8 Q8_0 blocks per warp iteration), weights
++// 8k..8k+7. Per row and block: two 4-byte loads (as 16-bit pairs), the half scale, 8 VMADs, one I2F (the
++// integer dot can exceed the 2^22 float-magic window) and one FMA. Any nb; nrows % 4 == 0 (the caller checks).
++// Measured on a GTX 550 Ti: uncapped (55 registers, 8 bytes of stack) it was only 2-3% faster than ws2; with
++// __launch_bounds__(128, 5) (50 registers, 8 bytes of stack) 10-12% faster (Qwen3-0.6B Q8_0 tg128 22.8 -> 25.0
++// tokens/s); with (128, 6) (42 registers, 24 bytes of stack) no faster than uncapped.
++__launch_bounds__(128, 5)
++static __global__ void mul_mat_vec_q8_0_fermi_vm16(
++        const block_q8_0 * __restrict__ vx,
++        const block_q16_fermi_vm * __restrict__ vy,
++        float * __restrict__ dst,
++        const int nb,
++        const int nrows,
++        const int64_t stride_row_x) {
++    constexpr int ROWS_PER_WARP = 4;
++    constexpr int WARPS         = 4;
++    constexpr int BLOCKS_PER_IT = 8;
++
++    const int first_row = blockIdx.x * (WARPS * ROWS_PER_WARP) + threadIdx.y * ROWS_PER_WARP;
++    if (first_row >= nrows) {
++        return; // warp-uniform
++    }
++    const int lane = threadIdx.x;
++    const int b    = lane >> 2;
++    const int k    = lane & 3;
++
++    const uint8_t * x_ptr   = reinterpret_cast<const uint8_t *>(vx + static_cast<int64_t>(first_row) * stride_row_x + b);
++    const int64_t row_bytes = stride_row_x * static_cast<int64_t>(sizeof(block_q8_0));
++
++    float acc[ROWS_PER_WARP] = { 0.0f, 0.0f, 0.0f, 0.0f };
++
++#pragma unroll 1
++    for (int ib = 0; ib < nb; ib += BLOCKS_PER_IT) {
++        const bool valid = ib + b < nb;
++        const block_q16_fermi_vm * yb = vy + ib + b;
++        const int2 z  = make_int2(0, 0);
++        const int2 y0 = valid ? *reinterpret_cast<const int2 *>(&yb->qs[8 * k])     : z;
++        const int2 y1 = valid ? *reinterpret_cast<const int2 *>(&yb->qs[8 * k + 4]) : z;
++        const float dy = valid ? yb->d : 0.0f;
++        // -128 * sum of this lane's 8 int16 y (weights are fed as q ^ 0x80 = q + 128).
++        const int start = -fvm_dot4(0x80808080u, y1, fvm_dot4(0x80808080u, y0, 0));
++
++#pragma unroll
++        for (int r = 0; r < ROWS_PER_WARP; ++r) {
++            const uint8_t * xb = x_ptr + r * row_bytes;
++            const uint32_t w0 = valid ? fvm_ld32_a2(xb + offsetof(block_q8_0, qs) + 8 * k)     : 0u;
++            const uint32_t w1 = valid ? fvm_ld32_a2(xb + offsetof(block_q8_0, qs) + 8 * k + 4) : 0u;
++            const float    dw = valid ? fvm_half(xb + offsetof(block_q8_0, d)) : 0.0f;
++            int a = fvm_dot4(w0 ^ 0x80808080u, y0, start);
++            a     = fvm_dot4(w1 ^ 0x80808080u, y1, a);
++            // The scale product is clamped so that a zero partial stays zero even when dw * dy overflows; it stays
++            // off the dependent chain (multiplying the partial first costs ~5% here, the clamp ~1%).
++            const float s = fmaxf(fminf(dw * dy, 3.402823466e38f), -3.402823466e38f);
++            acc[r] = fmaf(s, __int2float_rn(a), acc[r]);
++        }
++        x_ptr += BLOCKS_PER_IT * sizeof(block_q8_0);
++    }
++
++    const float sum = warp_reduce_sum_4rows_packed(acc[0], acc[1], acc[2], acc[3], lane);
++    if (lane < ROWS_PER_WARP && first_row + lane < nrows) {
++        dst[first_row + lane] = sum;
++    }
++}
++
++static void launch_mmvk_q8_0_vm16(
++        const block_q8_0 * src0_d, const block_q16_fermi_vm * src1_q, float * dst_d,
++        const int nb, const int nrows, const int64_t stride_row_x, cudaStream_t stream) {
++    mmvk_trace(GGML_TYPE_Q8_0, "vm16", nrows, static_cast<int64_t>(nb) * QK8_0);
++    constexpr int rows_per_block = 16;
++    const unsigned int nblocks_x = static_cast<unsigned int>((static_cast<int64_t>(nrows) + rows_per_block - 1) / rows_per_block);
++    const ggml_cuda_kernel_launch_params launch_params(dim3(nblocks_x, 1, 1), dim3(WARP_SIZE, 4, 1), 0, stream);
++    ggml_cuda_kernel_launch(mul_mat_vec_q8_0_fermi_vm16, launch_params, src0_d, src1_q, dst_d, nb, nrows, stride_row_x);
++}
++
++// int16 copy of one contiguous y vector (as in the Q4_K vm16 dispatch).
++static void fvm_quantize_y16(ggml_cuda_pool_alloc<char> & buf, const float * src1_d, const int64_t ne10, cudaStream_t stream) {
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    const int64_t qblocks     = ne10_padded / 256;
++    const ggml_cuda_kernel_launch_params qparams(dim3(static_cast<unsigned int>(qblocks)), dim3(256), 0, stream);
++    ggml_cuda_kernel_launch(quantize_q16_fermi_vm, qparams, src1_d,
++        reinterpret_cast<block_q16_fermi_vm *>(buf.get()), ne10, ne10_padded);
++}
++#endif // defined(GGML_CUDA_FERMI)
++
+ static __device__ __forceinline__ float q8_0_dot4_bias(const uint32_t q, const float4 y) {
+     const uint32_t u = q ^ 0x80808080u;
+     uint32_t u_ff;
+@@ -4320,7 +4443,7 @@ bool ggml_cuda_mul_mat_vec_kepler(
+             return true;
+         }
+         if ((ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_VM16 || ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_AUTO) &&
+-                (nb & 1) == 0 && (nrows & 3) == 0 &&
++                (nb & 1) == 0 && (nrows & 3) == 0 && GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / 256 <= 65535 &&
+                 src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
+             // One contiguous vector with even shapes only (as VM; odd shapes stay on vk2): the int16 copy has its own layout.
+             const int64_t ne10        = src1->ne[0];
+@@ -4521,7 +4644,20 @@ bool ggml_cuda_mul_mat_vec_kepler(
+             && (src0->ne[2] == 1 || (stride_channel_x & 1) == 0)
+             && (src0->ne[3] == 1 || (stride_sample_x & 1) == 0);
+         const mmvk_q8_0_variant variant = ggml_cuda_kepler_mmv_q8_variant();
+-        if (variant == MMVK_Q8_0_WS2 || variant == MMVK_Q8_0_AUTO) {
++#if defined(GGML_CUDA_FERMI)
++        if ((variant == MMVK_Q8_0_VM16 || variant == MMVK_Q8_0_AUTO) && (nrows & 3) == 0 &&
++                GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / 256 <= 65535 &&
++                src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
++            // One contiguous vector, any nb, rows in multiples of 4 (the int16 copy has its own layout); anything
++            // else keeps ws2, which GGML_CUDA_KEPLER_MMV_Q8=ws2 also selects here.
++            ggml_cuda_pool_alloc<char> src1_q16(ctx.pool(), GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) * sizeof(block_q16_fermi_vm) / QK8_1);
++            fvm_quantize_y16(src1_q16, src1_d, src1->ne[0], stream);
++            launch_mmvk_q8_0_vm16(src0_d, reinterpret_cast<const block_q16_fermi_vm *>(src1_q16.get()), dst_d, nb, nrows,
++                                  stride_row_x, stream);
++            return true;
++        }
++#endif // defined(GGML_CUDA_FERMI)
++        if (variant == MMVK_Q8_0_WS2 || variant == MMVK_Q8_0_AUTO || variant == MMVK_Q8_0_VM16) {
+ #define Q8WS2(MINB_, SH_) launch_mmvk_q8_0_ws2<MINB_, SH_>(src0_d, src1_d, dst_d, nb, nrows, stride_row_x, \
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, \
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, dst->ne[2], dst->ne[3], stream)
+-- 
+2.53.0
+
