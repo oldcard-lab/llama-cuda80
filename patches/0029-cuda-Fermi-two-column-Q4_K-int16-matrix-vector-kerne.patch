@@ -1,0 +1,261 @@
+From c70910c1201d69a6a29351f98104ecdb8964b3e5 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 10:33:31 +0000
+Subject: [PATCH] cuda: Fermi two-column Q4_K int16 matrix-vector kernel for
+ 2-8 columns
+
+Patch 0028 runs the Q4_K int16 matrix-vector kernel (vm16) once per column
+for batches of 2-8 columns, which reads the weights once per column. This
+patch adds mul_mat_vec_q4_K_fermi_vm16c2, which loads each Q4_K weight word
+once and applies it to two int16 columns, with one scale table per column.
+Each column keeps vm16's arithmetic order, so its results are identical to
+vm16 on that column (llama-perplexity at -ub 2, where every pass is a column
+pair: Qwen3-0.6B Q4_K_M 14.3605 with and without this kernel).
+
+For Fermi Q4_K batches of 2-8 contiguous columns with vm16's shape gates,
+every column is quantized to int16 once, column pairs run the new kernel
+and an odd last column runs vm16. The kernel uses 63 registers with 16 bytes
+of stack on sm_21; a variant that kept one column's sums in shared memory to
+avoid the spill was correct but no faster than vm16 per column.
+
+GTX 550 Ti, llama-batched-bench decode tokens/s in total, vm16 per column ->
+this kernel: Qwen3-0.6B Q4_K_M 2 sequences 36.9 -> 40.2, 8 sequences
+37.7 -> 41.1; LFM2.5-350M Q4_K_M 2 sequences 71.1 -> 79.1. test-backend-ops
+MUL_MAT for q4_K passes 134/134. GGML_CUDA_FERMI_VM16_C2=0 restores the
+per-column vm16 loop.
+---
+ ggml/src/ggml-cuda/mmvk.cu | 204 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 204 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmvk.cu b/ggml/src/ggml-cuda/mmvk.cu
+index 3e05f57..9bd5bca 100644
+--- a/ggml/src/ggml-cuda/mmvk.cu
++++ b/ggml/src/ggml-cuda/mmvk.cu
+@@ -2876,6 +2876,169 @@ static void launch_mmvk_q4_k_vm16(
+         src0_d, src1_q, dst_d, nb, nrows, stride_row_x);
+ }
+ 
++// Q4_K x int16 y matrix-vector kernel for Fermi, two columns per launch ("vm16c2", 2026-12-13). vm16's layout,
++// header decode and min term; each lane loads each Q4_K weight word once and applies it to both columns in turn, with
++// one shared scale table per column. Each column keeps vm16's order of operations, so its result equals vm16 on that
++// column. Each column's y words are loaded inside the row loop so both columns' y fragments are not live at once;
++// 63 registers with 16 bytes of stack on sm_21, still faster than two vm16 launches (Qwen3-0.6B Q4_K_M, two sequences,
++// GTX 550 Ti: 36.9 -> 40.2 tokens/s in total).
++template <bool EVEN_NB, bool FULL4>
++__launch_bounds__(128)
++static __global__ void mul_mat_vec_q4_K_fermi_vm16c2(
++        const block_q4_K * __restrict__ vx,
++        const block_q16_fermi_vm * __restrict__ vy0,
++        const block_q16_fermi_vm * __restrict__ vy1,
++        float * __restrict__ dst0,
++        float * __restrict__ dst1,
++        const int nb,
++        const int nrows,
++        const int64_t stride_row_x) {
++    constexpr int ROWS_PER_WARP   = 4;
++    constexpr int WARPS           = 4;
++    constexpr int BLOCKS_PER_ITER = 2;
++    constexpr int YW              = sizeof(block_q16_fermi_vm) / sizeof(int); // 18 words per y block
++    __shared__ float sc_tab[WARPS][2][2][32]; // [warp][column][half-warp ix][32]
++
++    const int first_row_in = blockIdx.x * (WARPS * ROWS_PER_WARP) + threadIdx.y * ROWS_PER_WARP;
++    if (first_row_in >= nrows) {
++        return; // warp-uniform
++    }
++
++    const int lane  = threadIdx.x;
++    const int ix    = lane >> 4;
++    const int itid  = lane & 15;
++    const int j     = itid & 7;
++    const int c0    = itid >> 3;
++    const int r_hdr = itid >> 2;
++    const int c_hdr = itid & 3;
++
++    const uint8_t * x_ptr   = reinterpret_cast<const uint8_t *>(vx + static_cast<int64_t>(first_row_in) * stride_row_x + ix);
++    const int64_t row_bytes = stride_row_x * static_cast<int64_t>(sizeof(block_q4_K));
++    const int row_lim       = FULL4 ? 3 : ((nrows - 1 - first_row_in < 3) ? (nrows - 1 - first_row_in) : 3);
++    const block_q16_fermi_vm * y0_ptr = vy0 + 8 * ix;
++    const block_q16_fermi_vm * y1_ptr = vy1 + 8 * ix;
++    volatile float * tab0 = sc_tab[threadIdx.y][0][ix];
++    volatile float * tab1 = sc_tab[threadIdx.y][1][ix];
++
++    float acc0[ROWS_PER_WARP] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    float acc1[ROWS_PER_WARP] = { 0.0f, 0.0f, 0.0f, 0.0f };
++    float mt_acc0 = 0.0f;
++    float mt_acc1 = 0.0f;
++
++#pragma unroll 1
++    for (int rem = nb; ; ) {
++        const bool valid = EVEN_NB ? true : (ix < rem);
++        const uint8_t * p_hdr = FULL4 ? (x_ptr + r_hdr * row_bytes) : (x_ptr + ((r_hdr <= row_lim) ? r_hdr * row_bytes : 0));
++        const uint4 hdr = valid ? *reinterpret_cast<const uint4 *>(p_hdr) : make_uint4(0u, 0u, 0u, 0u);
++        const float2 y0ds0 = valid ? *reinterpret_cast<const float2 *>(y0_ptr + 2 * c_hdr)     : make_float2(0.0f, 0.0f);
++        const float2 y0ds1 = valid ? *reinterpret_cast<const float2 *>(y0_ptr + 2 * c_hdr + 1) : make_float2(0.0f, 0.0f);
++        const float2 y1ds0 = valid ? *reinterpret_cast<const float2 *>(y1_ptr + 2 * c_hdr)     : make_float2(0.0f, 0.0f);
++        const float2 y1ds1 = valid ? *reinterpret_cast<const float2 *>(y1_ptr + 2 * c_hdr + 1) : make_float2(0.0f, 0.0f);
++
++        float d_sc0, d_sc1, d_m0, d_m1;
++        q4_k_decode_chunk_hdr(hdr, c_hdr, d_sc0, d_sc1, d_m0, d_m1);
++        mt_acc0 = fmaf(d_m0, y0ds0.y, fmaf(d_m1, y0ds1.y, mt_acc0));
++        mt_acc1 = fmaf(d_m0, y1ds0.y, fmaf(d_m1, y1ds1.y, mt_acc1));
++        tab0[r_hdr * 8 + 2 * c_hdr]     = d_sc0 * y0ds0.x;
++        tab0[r_hdr * 8 + 2 * c_hdr + 1] = d_sc1 * y0ds1.x;
++        tab1[r_hdr * 8 + 2 * c_hdr]     = d_sc0 * y1ds0.x;
++        tab1[r_hdr * 8 + 2 * c_hdr + 1] = d_sc1 * y1ds1.x;
++        asm volatile("" ::: "memory"); // sm_2x warp lockstep: scale stores precede their loads
++
++        const uint8_t * x_qs = x_ptr + offsetof(block_q4_K, qs) + 4 * itid;
++#pragma unroll
++        for (int r = 0; r < ROWS_PER_WARP; ++r) {
++            const uint8_t * q = FULL4 ? (x_qs + r * row_bytes) : (x_qs + ((r <= row_lim) ? r * row_bytes : 0));
++            const uint32_t w0 = valid ? *reinterpret_cast<const uint32_t *>(q)      : 0u;
++            const uint32_t w1 = valid ? *reinterpret_cast<const uint32_t *>(q + 64) : 0u;
++
++            // Keep vm16's per-column dot and fmaf order. Reload each column's small y
++            // words around the shared weights to avoid holding both vectors at once.
++            const int2 * y0q = reinterpret_cast<const int2 *>(reinterpret_cast<const int *>(y0_ptr + 2 * c0) + 2 + 2 * j);
++            const int2 z = make_int2(0, 0);
++            const int2 y00 = valid ? y0q[0]          : z;
++            const int2 y01 = valid ? y0q[YW / 2]     : z;
++            const int2 y02 = valid ? y0q[4 * YW / 2] : z;
++            const int2 y03 = valid ? y0q[5 * YW / 2] : z;
++            int a00 = static_cast<int>(Q4K_VM_MAGIC), a01 = a00, a02 = a00, a03 = a00;
++            q4_k_vm16_dot(w0, y00, y01, a00, a01);
++            q4_k_vm16_dot(w1, y02, y03, a02, a03);
++            const float f00 = tab0[r * 8 + 2 * c0];
++            const float f01 = tab0[r * 8 + 2 * c0 + 1];
++            const float f02 = tab0[r * 8 + 4 + 2 * c0];
++            const float f03 = tab0[r * 8 + 5 + 2 * c0];
++            acc0[r] = fmaf(f00, q4_k_vm_tofloat(a00), acc0[r]);
++            acc0[r] = fmaf(f01, q4_k_vm_tofloat(a01), acc0[r]);
++            acc0[r] = fmaf(f02, q4_k_vm_tofloat(a02), acc0[r]);
++            acc0[r] = fmaf(f03, q4_k_vm_tofloat(a03), acc0[r]);
++
++            const int2 * y1q = reinterpret_cast<const int2 *>(reinterpret_cast<const int *>(y1_ptr + 2 * c0) + 2 + 2 * j);
++            const int2 y10 = valid ? y1q[0]          : z;
++            const int2 y11 = valid ? y1q[YW / 2]     : z;
++            const int2 y12 = valid ? y1q[4 * YW / 2] : z;
++            const int2 y13 = valid ? y1q[5 * YW / 2] : z;
++            int b00 = static_cast<int>(Q4K_VM_MAGIC), b01 = b00, b02 = b00, b03 = b00;
++            q4_k_vm16_dot(w0, y10, y11, b00, b01);
++            q4_k_vm16_dot(w1, y12, y13, b02, b03);
++            const float g00 = tab1[r * 8 + 2 * c0];
++            const float g01 = tab1[r * 8 + 2 * c0 + 1];
++            const float g02 = tab1[r * 8 + 4 + 2 * c0];
++            const float g03 = tab1[r * 8 + 5 + 2 * c0];
++            acc1[r] = fmaf(g00, q4_k_vm_tofloat(b00), acc1[r]);
++            acc1[r] = fmaf(g01, q4_k_vm_tofloat(b01), acc1[r]);
++            acc1[r] = fmaf(g02, q4_k_vm_tofloat(b02), acc1[r]);
++            acc1[r] = fmaf(g03, q4_k_vm_tofloat(b03), acc1[r]);
++        }
++        asm volatile("" ::: "memory"); // prevent next-iteration table writes moving ahead of these reads
++
++        rem -= BLOCKS_PER_ITER;
++        if (rem <= 0) {
++            break;
++        }
++        x_ptr  += BLOCKS_PER_ITER * sizeof(block_q4_K);
++        y0_ptr += BLOCKS_PER_ITER * (QK_K / QK8_1);
++        y1_ptr += BLOCKS_PER_ITER * (QK_K / QK8_1);
++    }
++
++    // Branch-free min-term adds avoid divergence before the emulated-shuffle reductions.
++    const int r_hdr_out = (lane >> 2) & 3;
++    acc0[0] += q4_k_vm_sel(r_hdr_out, 0, mt_acc0);
++    acc0[1] += q4_k_vm_sel(r_hdr_out, 1, mt_acc0);
++    acc0[2] += q4_k_vm_sel(r_hdr_out, 2, mt_acc0);
++    acc0[3] += q4_k_vm_sel(r_hdr_out, 3, mt_acc0);
++    acc1[0] += q4_k_vm_sel(r_hdr_out, 0, mt_acc1);
++    acc1[1] += q4_k_vm_sel(r_hdr_out, 1, mt_acc1);
++    acc1[2] += q4_k_vm_sel(r_hdr_out, 2, mt_acc1);
++    acc1[3] += q4_k_vm_sel(r_hdr_out, 3, mt_acc1);
++
++    const float sum0 = warp_reduce_sum_4rows_packed(acc0[0], acc0[1], acc0[2], acc0[3], lane);
++    const float sum1 = warp_reduce_sum_4rows_packed(acc1[0], acc1[1], acc1[2], acc1[3], lane);
++    if (lane < ROWS_PER_WARP && first_row_in + lane < nrows) {
++        dst0[first_row_in + lane] = sum0;
++        dst1[first_row_in + lane] = sum1;
++    }
++}
++
++static void launch_mmvk_q4_k_vm16c2(
++        const block_q4_K * src0_d,
++        const block_q16_fermi_vm * src1_q0,
++        const block_q16_fermi_vm * src1_q1,
++        float * dst0_d,
++        float * dst1_d,
++        const int nb,
++        const int nrows,
++        const int64_t stride_row_x,
++        cudaStream_t stream) {
++    mmvk_trace(GGML_TYPE_Q4_K, "vm16c2", nrows, static_cast<int64_t>(nb) * QK_K);
++    constexpr int rows_per_block = 16;
++    const unsigned int nblocks_x = static_cast<unsigned int>((static_cast<int64_t>(nrows) + rows_per_block - 1) / rows_per_block);
++    const dim3 block_nums(nblocks_x, 1, 1);
++    const dim3 block_dims(WARP_SIZE, 4, 1);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
++    ggml_cuda_kernel_launch(mul_mat_vec_q4_K_fermi_vm16c2<true, true>, launch_params,
++        src0_d, src1_q0, src1_q1, dst0_d, dst1_d, nb, nrows, stride_row_x);
++}
++
+ // Q5_K x int16 y matrix-vector kernel for Fermi, "vm16" (2026-12-11). The Q4_K vm16 kernel with the fifth bit:
+ // same thread layout, header decode (Q5_K's d, dmin and scales sit where Q4_K's do), shared scale table and min
+ // term. Each lane also loads one 32-bit word of qh per row (bytes 4j..4j+3, the elements it owns) and ORs bit s of
+@@ -4384,6 +4547,15 @@ static bool ggml_cuda_kepler_attn_enabled() {
+     return enabled;
+ }
+ 
++// GGML_CUDA_FERMI_VM16_C2=0: Fermi Q4_K 2-8-column batches run vm16 per column instead of the 2-column kernel.
++static bool mmvk_fermi_c2_enabled() {
++    static const bool enabled = []() {
++        const char * env = std::getenv("GGML_CUDA_FERMI_VM16_C2");
++        return env == nullptr || std::strcmp(env, "0") != 0;
++    }();
++    return enabled;
++}
++
+ // Largest batch that runs the single-column kernels once per column. Q8_0, Q4_0 and Q5_0 stop at 5: above that the
+ // prompt GEMM's 8-column kernel is faster for these cheap-to-dequantize types (GTX 550 Ti, Qwen3-0.6B Q8_0 pp6 29.0 vs
+ // 31.2 t/s); the other types loop up to 8. GGML_CUDA_KEPLER_MMV_NCOLS=n sets the limit for every type (0 = off).
+@@ -4574,6 +4746,38 @@ bool ggml_cuda_mul_mat_vec_kepler(
+     float       * dst_d  = static_cast<float *>(dst->data);
+     cudaStream_t  stream = ctx.stream();
+ 
++#if defined(GGML_CUDA_FERMI)
++    // Fermi Q4_K, 2-8 contiguous columns: quantize every column to int16 once, run the 2-column vm16 kernel on column
++    // pairs (each weight read once per pair) and vm16 on an odd last column. Same shape gates as vm16.
++    if (src0->type == GGML_TYPE_Q4_K && src1->ne[1] > 1 && mmvk_fermi_c2_enabled() &&
++            (ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_VM16 || ggml_cuda_kepler_mmv_q4k_variant() == MMVK_Q4_K_AUTO) &&
++            (nb & 1) == 0 && (nrows & 3) == 0 && GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING) / 256 <= 65535 &&
++            src1->ne[2] == 1 && src1->ne[3] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1) {
++        const block_q4_K * src0_d = static_cast<const block_q4_K *>(src0->data);
++        const int64_t ncols       = src1->ne[1];
++        const int64_t ne10        = src1->ne[0];
++        const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++        const int64_t col_blocks  = ne10_padded / QK8_1;
++        ggml_cuda_pool_alloc<char> src1_q16(ctx.pool(), ncols * col_blocks * sizeof(block_q16_fermi_vm));
++        block_q16_fermi_vm * q16 = reinterpret_cast<block_q16_fermi_vm *>(src1_q16.get());
++        const ggml_cuda_kernel_launch_params qparams(dim3(static_cast<unsigned int>(ne10_padded / 256)), dim3(256), 0, stream);
++        for (int64_t col = 0; col < ncols; ++col) {
++            ggml_cuda_kernel_launch(quantize_q16_fermi_vm, qparams, src1_d + col * stride_column_y,
++                q16 + col * col_blocks, ne10, ne10_padded);
++        }
++        int64_t col = 0;
++        for (; col + 1 < ncols; col += 2) {
++            launch_mmvk_q4_k_vm16c2(src0_d, q16 + col * col_blocks, q16 + (col + 1) * col_blocks,
++                dst_d + col * stride_column_dst, dst_d + (col + 1) * stride_column_dst, nb, nrows, stride_row_x, stream);
++        }
++        if (col < ncols) {
++            launch_mmvk_q4_k_vm16(src0_d, q16 + col * col_blocks, dst_d + col * stride_column_dst, nb, nrows,
++                stride_row_x, stream);
++        }
++        return true;
++    }
++#endif // defined(GGML_CUDA_FERMI)
++
+     // 2-8 columns of a type without multi-column kernels: one single-column launch per column, on column views.
+     // Every column has the same shape and alignment, so the first column decides for all of them.
+     if (src1->ne[1] > 1 && src0->type != GGML_TYPE_Q3_K) {
+-- 
+2.53.0
+

@@ -114,7 +114,11 @@
     {
       "file": "0028-cuda-run-the-Kepler-matrix-vector-kernels-per-column.patch",
       "sha256": "4e74e9b4ec72e92b7b2307bb5fb1374ae0034e377d55e0768ff42b33031643ce"
+    },
+    {
+      "file": "0029-cuda-Fermi-two-column-Q4_K-int16-matrix-vector-kerne.patch",
+      "sha256": "d17f6ee2c6c072fecf7765307c639b225ab989078badf5edeebf2037fb61c1d0"
     }
   ],
-  "tree": "25fa67108f093adbbdc573ebc1447badcde33159"
+  "tree": "60d16022155b4f592c04f10bb0e2b669d6693b9f"
 }
