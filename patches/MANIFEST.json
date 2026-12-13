@@ -110,7 +110,11 @@
     {
       "file": "0027-cuda-faster-short-prompt-passes-on-Kepler-and-Fermi-.patch",
       "sha256": "f6476439a7ac3992db3b18141cbb8d7e61f7a484262447d6253e73a8386975ca"
+    },
+    {
+      "file": "0028-cuda-run-the-Kepler-matrix-vector-kernels-per-column.patch",
+      "sha256": "4e74e9b4ec72e92b7b2307bb5fb1374ae0034e377d55e0768ff42b33031643ce"
     }
   ],
-  "tree": "4347ab5e0571b5079e0983bf52289c000b2b73fc"
+  "tree": "25fa67108f093adbbdc573ebc1447badcde33159"
 }
