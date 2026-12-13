@@ -118,7 +118,11 @@
     {
       "file": "0029-cuda-Fermi-two-column-Q4_K-int16-matrix-vector-kerne.patch",
       "sha256": "d17f6ee2c6c072fecf7765307c639b225ab989078badf5edeebf2037fb61c1d0"
+    },
+    {
+      "file": "0030-cuda-smaller-softmax-blocks-on-Fermi-for-rows-that-f.patch",
+      "sha256": "e88185ad3483876f6325e70ae269a0bbc92dfa7124719eac3900d6e3a3ebdec1"
     }
   ],
-  "tree": "60d16022155b4f592c04f10bb0e2b669d6693b9f"
+  "tree": "598afc1fcf43265823e72586d47ff991b1b0ce54"
 }

@@ -1,0 +1,88 @@
+From 4b3c1d69ecdbe9d0e55cb6dd5d6b7735cedac26a Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 15:52:39 +0000
+Subject: [PATCH] cuda: smaller softmax blocks on Fermi for rows that fit
+ shared memory
+
+Upstream launches one block per softmax row with up to 1024 threads. A Fermi SM
+holds at most 1536 threads, so a 1024-thread block runs alone on its SM; on a
+4-SM GTX 550 Ti the attention softmax of a vision encoder (912-1024 columns,
+about 11k rows per layer) moved data at roughly 2.5 GB/s.
+
+On devices below Kepler, rows longer than the block now run the same kernel
+with a fixed block of 128 threads (up to 8 rows per SM), as long as four such
+blocks fit the SM's shared memory (rows up to about 3000 columns). Longer rows
+keep the upstream launch: with only one or two small blocks per SM they were
+slower (LFM2.5-350M prompt at 8k context -27% before this limit).
+GGML_CUDA_FERMI_SMAX_BS=128|256|512 picks the block; any other value restores
+the upstream launch.
+
+Each thread now sums several columns before the block reduction, so a row sum
+can differ from upstream by ordinary FP32 summation-order rounding.
+
+GTX 550 Ti, against GGML_CUDA_FERMI_SMAX_BS=0:
+- LFM2.5-VL-450M image encode: 1167 -> 972 ms per 1024-patch tile,
+  1252 -> 1012 ms for a 912-patch image; transcriptions byte-identical
+- Qwen3-0.6B Q4_K_M pp512: +6% (d0), +18% (d1024), +8% (d2048); tg unchanged
+- LFM2.5-350M Q4_K_M pp512 @ d2048 +6%; d4096 and d8192 unchanged
+- test-backend-ops SOFT_MAX: 214/214 OK; perplexity 13.9278 -> 13.9288
+---
+ ggml/src/ggml-cuda/softmax.cu | 35 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/softmax.cu b/ggml/src/ggml-cuda/softmax.cu
+index 991fa0c..685299f 100644
+--- a/ggml/src/ggml-cuda/softmax.cu
++++ b/ggml/src/ggml-cuda/softmax.cu
+@@ -257,6 +257,27 @@ static __global__ void soft_max_back_f32(
+     }
+ }
+ 
++// Fermi: fixed-size blocks for long rows, so several rows share an SM (see soft_max_f32_cuda).
++template <int block, typename T>
++static void launch_soft_max_fermi(const float * x, const T * mask, const float * sinks, float * dst,
++                                  const soft_max_params & p, cudaStream_t stream, dim3 block_nums, size_t nbytes_shared,
++                                  size_t smpbo) {
++    CUDA_SET_SHARED_MEMORY_LIMIT((soft_max_f32<true, 0, block, T>), smpbo);
++    soft_max_f32<true, 0, block><<<block_nums, dim3(block, 1, 1), nbytes_shared, stream>>>(x, mask, sinks, dst, p);
++}
++
++static int ggml_cuda_fermi_smax_block() {
++    static const int bs = [] {
++        const char * e = getenv("GGML_CUDA_FERMI_SMAX_BS");
++        if (e == nullptr)          return 128;
++        if (strcmp(e, "128") == 0) return 128;
++        if (strcmp(e, "256") == 0) return 256;
++        if (strcmp(e, "512") == 0) return 512;
++        return 0;  // "0" and anything else: upstream
++    }();
++    return bs;
++}
++
+ template<int... Ns, typename T>
+ static void launch_soft_max_kernels(const float * x, const T * mask, const float * sinks, float * dst,
+                              const soft_max_params & p, cudaStream_t stream, dim3 block_dims, dim3 block_nums, size_t nbytes_shared)
+@@ -330,7 +351,19 @@ static void soft_max_f32_cuda(const float *                                x,
+     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+ 
+ 
+-    if (nbytes_shared <= smpbo) {
++    // Fermi (<= 1536 threads per SM, 4 SMs on a GTX 550 Ti): a 1024-thread block per row runs one row per SM at a
++    // time. Long rows use a fixed smaller block instead (same kernel; each thread sums more columns before the block
++    // reduction, so the row sum may differ from upstream in the last bits).
++    const int fermi_bs = ggml_cuda_info().devices[id].cc < GGML_CUDA_CC_KEPLER ? ggml_cuda_fermi_smax_block() : 0;
++    // Only while 4 such blocks fit the SM's shared memory (rows up to ~3000 columns): longer rows would run one small
++    // block per SM, slower than upstream (LFM2.5-350M prompt at 8k context -27% in the round-8 A/B).
++    if (4*nbytes_shared <= smpbo && fermi_bs != 0 && ncols_x > fermi_bs) {
++        switch (fermi_bs) {
++            case 256: launch_soft_max_fermi<256>(x, mask, sinks, dst, params, stream, block_nums, nbytes_shared, smpbo); break;
++            case 512: launch_soft_max_fermi<512>(x, mask, sinks, dst, params, stream, block_nums, nbytes_shared, smpbo); break;
++            default:  launch_soft_max_fermi<128>(x, mask, sinks, dst, params, stream, block_nums, nbytes_shared, smpbo); break;
++        }
++    } else if (nbytes_shared <= smpbo) {
+         launch_soft_max_kernels<32, 64, 128, 256, 512, 1024, 2048, 4096>(x, mask, sinks, dst, params, stream, block_dims, block_nums, nbytes_shared);
+     } else {
+         #if defined(GGML_USE_HIP) || CUDART_VERSION > 8000
+-- 
+2.53.0
+
