@@ -109,8 +109,8 @@
     },
     {
       "file": "0027-cuda-faster-short-prompt-passes-on-Kepler-and-Fermi-.patch",
-      "sha256": "fbe2eaa58b283b54758cf0b93fe2b9d51f25b800c8a5d5f49e38e1cd1c789d94"
+      "sha256": "f6476439a7ac3992db3b18141cbb8d7e61f7a484262447d6253e73a8386975ca"
     }
   ],
-  "tree": "780c611a7ca9065e25ba1f34168d1ce359dc3b85"
+  "tree": "4347ab5e0571b5079e0983bf52289c000b2b73fc"
 }
