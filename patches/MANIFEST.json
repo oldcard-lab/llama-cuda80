@@ -106,7 +106,11 @@
     {
       "file": "0026-cuda-Fermi-int16-matrix-vector-kernel-for-Q4_0-Q4_1-.patch",
       "sha256": "98a4914131b060ad63107f61cdf62759e423f5106bc2446ffc2b386bdceee355"
+    },
+    {
+      "file": "0027-cuda-faster-short-prompt-passes-on-Kepler-and-Fermi-.patch",
+      "sha256": "fbe2eaa58b283b54758cf0b93fe2b9d51f25b800c8a5d5f49e38e1cd1c789d94"
     }
   ],
-  "tree": "d008e82f2e868e6df1ff763262414ff0bc776d04"
+  "tree": "780c611a7ca9065e25ba1f34168d1ce359dc3b85"
 }

@@ -8,7 +8,7 @@ Only write content suitable for publication. Do not include host names, user pat
 
 ## Patch series
 
-`patches/` contains the shared patches 0001–0009 and Fermi patches 0010–0026. Regenerate patch files and `patches/MANIFEST.json` from the reviewed development branch. Do not hand-edit patches. The manifest records patch hashes and the expected tree.
+`patches/` contains the shared patches 0001–0009 and Fermi patches 0010–0027 (0027 also changes the Kepler prompt kernels). Regenerate patch files and `patches/MANIFEST.json` from the reviewed development branch. Do not hand-edit patches. The manifest records patch hashes and the expected tree.
 
 Before each commit, run:
 
