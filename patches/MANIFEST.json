@@ -122,7 +122,11 @@
     {
       "file": "0030-cuda-smaller-softmax-blocks-on-Fermi-for-rows-that-f.patch",
       "sha256": "e88185ad3483876f6325e70ae269a0bbc92dfa7124719eac3900d6e3a3ebdec1"
+    },
+    {
+      "file": "0031-cuda-CONV_2D-as-im2col-cuBLAS-SGEMM-on-Fermi.patch",
+      "sha256": "88a5f972f09ad9689d790299f16d6c71d0ee8671d8165dbee8243799d31c770a"
     }
   ],
-  "tree": "598afc1fcf43265823e72586d47ff991b1b0ce54"
+  "tree": "e6ad2e1a49953b5cdb4810a084bfe627719e96aa"
 }
